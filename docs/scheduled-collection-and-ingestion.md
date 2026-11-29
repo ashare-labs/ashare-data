@@ -52,7 +52,7 @@
   指数价格的单位是点，不把来源的指数成交量当作股票股数；没有可用成交量或成交额时返回缺失值。
 - **监控**：盘后任务输出 `market-evening-latest.json`，区分运行中、成功、失败、中断和未挂载待发布。
   `setup_scheduled_collection.py` 默认生成独立 5 分钟监控任务，产出
-  `<updater>/collection-status.json`；可用 `--monitor-config <json>` 改用自定义监控配置。
+  `<updater>/collection-status.json`；Mini 把正式库放在外置盘时，应指定内盘 `--collection-state-dir <目录>`，采集日志、监控配置和报告就留在内盘，掉盘仍可记录和告警。可用 `--monitor-config <json>` 改用自定义监控配置。
   将生成的报告路径填入 A 宽 product profile 的 `collection_status_path`，QuantWeb 在主导航「采集水位」展示。
 - **分类与公司事项**：调度器生成交易周内 18:00 的 `membership run`，与每天 22:00 的
   `scheduled-facts run`。各自留存采集证据，通过现有市场版本发布锁写入；

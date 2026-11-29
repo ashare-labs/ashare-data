@@ -27,8 +27,9 @@ def _write_plist(path, payload):
 
 
 
-def default_monitor_config(updater_root, release_root, benchmark_securities):
+def default_monitor_config(updater_root, release_root, benchmark_securities, state_dir=None):
     root = Path(updater_root)
+    state = Path(state_dir) if state_dir else root
     feeds = [
         dict(id="equity", label="个股日线", frequency="session", tables=["bars_1d"],
              asset_class="equity", coverage_kind="daily", job="market"),
@@ -53,7 +54,7 @@ def default_monitor_config(updater_root, release_root, benchmark_securities):
     ])
     return dict(release_root=str(release_root), calendar_db=str(root / "control.sqlite3"),
                 jobs={
-                    "market": dict(label="盘后正式发布", report=str(root / "market-evening-latest.json")),
+                    "market": dict(label="盘后正式发布", report=str(state / "market-evening-latest.json")),
                     "facts": dict(label="公司事件与财报", format="dated_facts",
                                   report=str(root / "scheduled-facts" / "{day}" / "result.json"),
                                   lock=str(root / "scheduled-facts" / "scheduled-facts.lock")),
@@ -70,16 +71,18 @@ def render_launch_agents(
     macro_config=None,
     release_root=None,
     monitor_config=None,
+    collection_state_dir=None,
 ):
     output_dir = Path(output_dir).expanduser().resolve()
     updater_root = Path(updater_root).expanduser().resolve()
     market_python = str(Path(market_python).expanduser().absolute())
-    logs_dir = updater_root / "logs"
+    state_dir = Path(collection_state_dir).expanduser().resolve() if collection_state_dir else updater_root
+    logs_dir = state_dir / "logs"
     logs_dir.mkdir(parents=True, exist_ok=True)
     plists = {}
 
     # 1. Weekday 16:10 Asia/Shanghai: capture universe + Sina 1-minute rolling window after close.
-    close_script = updater_root / "run-close-capture.sh"
+    close_script = state_dir / "run-close-capture.sh"
     close_script.write_text(
         "#!/bin/sh\n"
         "set -eu\n"
@@ -120,7 +123,7 @@ def render_launch_agents(
                 "--due",
                 "--publish-if-mounted",
                 "--run-report",
-                str(updater_root / "market-evening-latest.json"),
+                str(state_dir / "market-evening-latest.json"),
             ],
             "StartCalendarInterval": {"Hour": 20, "Minute": 35},
             "RunAtLoad": False,
@@ -220,7 +223,7 @@ def render_launch_agents(
                 "ProgramArguments": [
                     market_python, "-B", str(Path(__file__).with_name("monitor_collection.py").resolve()),
                     "--config", str(Path(monitor_config).expanduser().resolve()),
-                    "--output", str(updater_root / "collection-status.json"), "--notify",
+                    "--output", str(state_dir / "collection-status.json"), "--notify",
                 ],
                 "StartInterval": 300,
                 "RunAtLoad": True,
@@ -250,6 +253,7 @@ def setup_collection(
     macro_config=None,
     benchmark_securities=None,
     monitor_config=None,
+    collection_state_dir=None,
     backfill_now=False,
     install_launch_agents=False,
 ):
@@ -304,11 +308,12 @@ def setup_collection(
     finally:
         store.close()
 
+    state_dir = Path(collection_state_dir).expanduser().resolve() if collection_state_dir else updater_root
     if monitor_config is None:
-        monitor_config = updater_root / "monitor.json"
+        monitor_config = state_dir / "monitor.json"
         if not monitor_config.exists():
             atomic_write(monitor_config, canonical(
-                default_monitor_config(updater_root, resolved_release, persisted["benchmark_securities"])
+                default_monitor_config(updater_root, resolved_release, persisted["benchmark_securities"], state_dir)
             ))
     plists = render_launch_agents(
         output_plist_dir,
@@ -320,6 +325,7 @@ def setup_collection(
         macro_config=macro_config,
         release_root=resolved_release,
         monitor_config=monitor_config,
+        collection_state_dir=state_dir,
     )
 
     installed = []
@@ -356,7 +362,7 @@ def setup_collection(
         "free_reserve_bytes": persisted.get("free_reserve_bytes"),
         "plists": plists,
         "collection_monitor_config": str(monitor_config),
-        "collection_status_path": str(updater_root / "collection-status.json"),
+        "collection_status_path": str(state_dir / "collection-status.json"),
         "installed_launch_agents": installed,
         "backfill_exit_code": backfill_exit,
     }
@@ -378,6 +384,7 @@ def main(argv=None):
     p.add_argument("--dispatcher-script")
     p.add_argument("--macro-config")
     p.add_argument("--monitor-config")
+    p.add_argument("--collection-state-dir", help="Keep launchd logs and monitor reports on the system disk")
     p.add_argument("--benchmarks", nargs="*", choices=BENCHMARKS)
     p.add_argument("--backfill-now", action="store_true")
     p.add_argument("--install-launch-agents", action="store_true")
@@ -397,6 +404,7 @@ def main(argv=None):
         dispatcher_script=args.dispatcher_script,
         macro_config=args.macro_config,
         monitor_config=args.monitor_config,
+        collection_state_dir=args.collection_state_dir,
         benchmark_securities=args.benchmarks,
         backfill_now=args.backfill_now,
         install_launch_agents=args.install_launch_agents,

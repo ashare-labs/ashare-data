@@ -1243,3 +1243,31 @@ def test_setup_generates_report_configuration_by_default(tmp_path):
     config.write_text('{"custom": true}')
     mod.setup_collection(**options)
     assert json.loads(config.read_bytes()) == {"custom": True}
+
+
+def test_setup_keeps_monitor_and_launch_logs_off_the_market_disk(tmp_path):
+    setup_path = Path(__file__).parents[2] / "scripts" / "setup_scheduled_collection.py"
+    spec = importlib.util.spec_from_file_location("setup_collector_system_disk", setup_path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    from plistlib import loads
+
+    sdk, state = tmp_path / "sdk", tmp_path / "internal"
+    sdk.mkdir()
+    res = mod.setup_collection(
+        updater_root=tmp_path / "external" / "updater", sdk_path=sdk,
+        release_root=tmp_path / "external" / "release", market_python=sys.executable,
+        output_plist_dir=tmp_path / "plists", collection_state_dir=state,
+    )
+    assert res["collection_monitor_config"] == str(state / "monitor.json")
+    assert res["collection_status_path"] == str(state / "collection-status.json")
+    settings = json.loads((state / "monitor.json").read_bytes())
+    assert settings["jobs"]["market"]["report"] == str(state / "market-evening-latest.json")
+    for path in res["plists"].values():
+        data = loads(Path(path).read_bytes())
+        assert Path(data["StandardOutPath"]).parent == state / "logs"
+        assert Path(data["StandardErrorPath"]).parent == state / "logs"
+    close = loads(Path(res["plists"]["market_close_capture"]).read_bytes())
+    assert close["ProgramArguments"][1] == str(state / "run-close-capture.sh")
+    evenings = loads(Path(res["plists"]["market_evening_publish"]).read_bytes())
+    assert str(state / "market-evening-latest.json") in evenings["ProgramArguments"]
