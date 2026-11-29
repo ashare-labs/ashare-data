@@ -340,7 +340,7 @@ def test_bao_coverage_requires_post_close_complete_scope_and_roster():
     raw = {
         name: dict(request={"method": name, "params": {"date":day}}, obs=None,
                    status="ok", fields=list(FIELDS), observed_at=clock,
-                   capture_sha256="a"*64, rows=[native]),
+                   capture_sha256="a"*64, rows=[native, dict(native, code="sh.560150")]),
         "query_all_stock": dict(request={"method":"query_all_stock","params":{"day":day}},
                                 status="ok", observed_at=clock, capture_sha256="b"*64,
                                 rows=[{"code":"sh.600000"},{"code":"sz.000001"}]),

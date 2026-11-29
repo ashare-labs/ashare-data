@@ -1,4 +1,5 @@
 """Conservative CMES/BaoStock splice of raw-relative adjustment factors."""
+import re
 from decimal import Decimal, InvalidOperation, localcontext
 
 from ashare_data.core.model import digest, require
@@ -24,17 +25,22 @@ def bao_factor_coverage(day, batches, known):
     if instant(f["observed_at"]) < instant(day + "T15:00:00+08:00"):
         return []
     roster = {equity_security(x.get("code")) for x in r["rows"]} & known.keys()
-    seen = set()
+    seen_codes, seen = set(), set()
     for native in f["rows"]:
-        security = equity_security(native.get("code"))
+        code = native.get("code")
         try:
-            if (not security or security in seen or native.get("dividOperateDate") != day
+            if (not isinstance(code, str) or not re.fullmatch(r"(sh|sz|bj)\.[0-9]{6}", code)
+                    or code in seen_codes or native.get("dividOperateDate") != day
                     or not all((number := Decimal(str(native[k]))).is_finite() and number > 0
                                for k in FIELDS - {"code", "dividOperateDate"})):
                 return []
         except (KeyError, InvalidOperation):
             return []
-        seen.add(security)
+        seen_codes.add(code)
+        # The actual all-market endpoint mixes stocks and ETFs. Well-formed
+        # non-equity events are outside this stock certificate, not missing data.
+        if security := equity_security(code):
+            seen.add(security)
     observed = max(instant(f["observed_at"]), instant(r["observed_at"]))
     return [row("coverage", security, KEY, day, observed, "baostock", f["capture_sha256"],
                 {"event_expected": security in seen, "roster_sha256": r["capture_sha256"]})
