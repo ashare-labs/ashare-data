@@ -372,8 +372,23 @@ def child(item, day, jobs):
         result = run(item["profile"], execute=True, as_of=day, max_jobs=jobs)
     complete = result["all_requested_jobs_received"]
     deferred = result.get("deferred", False)
-    return dict(complete=complete, settled=not deferred and (complete or result["attempted"] == 0),
-                deferred=deferred, result=result)
+    settled = not deferred and (complete or result["attempted"] == 0)
+    items = result.get("items")
+    retry_later = bool(
+        not complete
+        and not deferred
+        and not settled
+        and isinstance(items, list)
+        and items
+        and not any(entry.get("status") == "未尝试" for entry in items)
+    )
+    return dict(
+        complete=complete,
+        settled=settled,
+        deferred=deferred,
+        retry_later=retry_later,
+        result=result,
+    )
 
 
 def invoke(item, day, jobs, output):
@@ -535,8 +550,11 @@ def run(profile, *, execute=False, clock=None, runner=invoke, usage_reader=usage
                         if current and current["day"] > day:
                             raise ValueError("collection clock moved backwards")
                         due = due_key(item, now)
-                        if current and current["settled"] and current["due"] == due:
-                            continue
+                        if current and current["due"] == due:
+                            if current.get("complete"):
+                                continue
+                            if current.get("settled") and current["day"] == day:
+                                continue
                         if not dependencies_ready(item,config,state,now):
                             pending_reason='source_dependency_pending'
                             continue
@@ -602,10 +620,20 @@ def run(profile, *, execute=False, clock=None, runner=invoke, usage_reader=usage
                     held_stores.remove(store)
                     try:
                         result = future.result()
-                        current.update(complete=result["complete"], settled=result["settled"],
-                                       result=str(folder / "stdout.json"), error=None)
+                        incomplete_reason = (
+                            "daily_attempts_exhausted"
+                            if result["settled"] and not result["complete"]
+                            else None
+                        )
+                        current.update(
+                            complete=result["complete"],
+                            settled=result["settled"],
+                            result=str(folder / "stdout.json"),
+                            error=None,
+                            incomplete_reason=incomplete_reason,
+                        )
                         save(folder / "result.json", result)
-                        if result.get("deferred"):
+                        if result.get("deferred") or result.get("retry_later"):
                             skipped.add(item["id"])
                     except (OSError, ValueError, RuntimeError, KeyError, TimeoutError) as error:
                         current["error"] = type(error).__name__ + ": " + str(error)
@@ -621,14 +649,40 @@ def run(profile, *, execute=False, clock=None, runner=invoke, usage_reader=usage
                     save(state_path, state)
                     if not parallel:
                         time.sleep(config["between_chunks_seconds"])
-        last_day = clock().date().isoformat()
+        final_now = clock()
+        last_day = final_now.date().isoformat()
         totals = {scope: budget_totals(budget, last_day) for scope, budget in budgets.items()}
-        summary.update(actual_run_at=clock().isoformat(), reason=reason, work=work, items=state["items"],
+        complete_ids, incomplete_ids, errored_ids, dependency_blocked_ids = [], [], [], []
+        for item in config["items"]:
+            entry = state["items"].get(item["id"])
+            due = due_key(item, final_now)
+            if entry and entry.get("due") == due and entry.get("complete"):
+                complete_ids.append(item["id"])
+            elif entry and entry.get("error"):
+                errored_ids.append(item["id"])
+            elif item.get("depends_on") and not dependencies_ready(item, config, state, final_now):
+                dependency_blocked_ids.append(item["id"])
+            elif entry and not entry.get("complete"):
+                incomplete_ids.append(item["id"])
+        health = dict(
+            as_of_day=last_day,
+            complete_count=len(complete_ids),
+            incomplete_count=len(incomplete_ids),
+            errored_count=len(errored_ids),
+            dependency_blocked_count=len(dependency_blocked_ids),
+            complete_ids=complete_ids,
+            incomplete_ids=incomplete_ids,
+            errored_ids=errored_ids,
+            dependency_blocked_ids=dependency_blocked_ids,
+        )
+        summary.update(actual_run_at=final_now.isoformat(), reason=reason, work=work, items=state["items"],
+                       health=health,
                        usage={key: sum(v.get(key, 0) for v in totals.values()) for key in ("requests", "response_bytes")},
                        usage_by_budget=totals, state_path=str(state_path), peak_active_children=peak,
                        elapsed_seconds=time.monotonic()-started, usage_scan_seconds=usage_scan_seconds,
                        launched_chunks=launched, natural_schedule_observed=False)
         save(root / "latest.json", summary)
+        save(root / "health-summary.json", health)
         return summary
 
 

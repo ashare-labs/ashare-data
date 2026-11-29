@@ -1,0 +1,295 @@
+"""Prepare or migrate Mac mini daily/minute collection, backfill, and launchd schedules.
+
+Updates existing CONFIG.json bindings when migrating an existing updater root,
+and never installs launchd services unless --install-launch-agents is passed.
+"""
+
+import argparse
+from datetime import datetime
+import json
+from pathlib import Path
+import plistlib
+import shutil
+import subprocess
+from zoneinfo import ZoneInfo
+
+from ashare_data.cli.daily_increment import main as daily_update_cli
+from ashare_data.storage.daily_increment import IncrementStore, rebind_config
+
+
+def _write_plist(path, payload):
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(plistlib.dumps(payload, sort_keys=True))
+    return str(path)
+
+
+def render_launch_agents(
+    output_dir,
+    *,
+    market_python,
+    updater_root,
+    free_python=None,
+    registry_profile=None,
+    dispatcher_script=None,
+    macro_config=None,
+):
+    output_dir = Path(output_dir).expanduser().resolve()
+    updater_root = Path(updater_root).expanduser().resolve()
+    market_python = str(Path(market_python).expanduser().absolute())
+    logs_dir = updater_root / "logs"
+    logs_dir.mkdir(parents=True, exist_ok=True)
+    plists = {}
+
+    # 1. Weekday 16:10 Asia/Shanghai: capture universe + Sina 1-minute rolling window after close.
+    close_script = updater_root / "run-close-capture.sh"
+    close_script.write_text(
+        "#!/bin/sh\n"
+        "set -eu\n"
+        "TODAY=$(TZ=Asia/Shanghai date +%F)\n"
+        f'exec "{market_python}" -B -m ashare_data.cli daily-update run '
+        f'--root "{updater_root}" --date "$TODAY" --phase close\n',
+        encoding="utf-8",
+    )
+    close_script.chmod(0o755)
+    weekday_intervals = [{"Weekday": d, "Hour": 16, "Minute": 10} for d in (1, 2, 3, 4, 5)]
+    plists["market_close_capture"] = _write_plist(
+        output_dir / "local.ashare-data.market-close-capture.plist",
+        {
+            "Label": "local.ashare-data.market-close-capture",
+            "ProgramArguments": ["/bin/sh", str(close_script)],
+            "StartCalendarInterval": weekday_intervals,
+            "RunAtLoad": False,
+            "ProcessType": "Background",
+            "StandardOutPath": str(logs_dir / "market-close-capture.log"),
+            "StandardErrorPath": str(logs_dir / "market-close-capture.err.log"),
+        },
+    )
+
+    # 2. Daily 20:35: reconcile BaoStock daily/status/factors + Sohu fallback + publish MarketRelease.
+    plists["market_evening_publish"] = _write_plist(
+        output_dir / "local.ashare-data.market-evening-publish.plist",
+        {
+            "Label": "local.ashare-data.market-evening-publish",
+            "ProgramArguments": [
+                market_python,
+                "-B",
+                "-m",
+                "ashare_data.cli",
+                "daily-update",
+                "run",
+                "--root",
+                str(updater_root),
+                "--due",
+                "--publish-if-mounted",
+            ],
+            "StartCalendarInterval": {"Hour": 20, "Minute": 35},
+            "RunAtLoad": False,
+            "ProcessType": "Background",
+            "StandardOutPath": str(logs_dir / "market-evening-publish.log"),
+            "StandardErrorPath": str(logs_dir / "market-evening-publish.err.log"),
+        },
+    )
+
+    # 3. Daily 21:05: unified free-updates 198+19 registry dispatch.
+    if free_python and registry_profile and dispatcher_script:
+        free_logs = Path(registry_profile).expanduser().resolve().parent / "logs"
+        free_logs.mkdir(parents=True, exist_ok=True)
+        plists["free_registry_dispatch"] = _write_plist(
+            output_dir / "local.ashare-data.scoped-incremental.plist",
+            {
+                "Label": "local.ashare-data.scoped-incremental",
+                "ProgramArguments": [
+                    str(Path(free_python).expanduser().absolute()),
+                    "-I",
+                    str(Path(dispatcher_script).expanduser().resolve()),
+                    "--profile",
+                    str(Path(registry_profile).expanduser().resolve()),
+                    "--execute",
+                ],
+                "StartCalendarInterval": {"Hour": 21, "Minute": 5},
+                "RunAtLoad": False,
+                "ProcessType": "Background",
+                "StandardOutPath": str(free_logs / "scoped-incremental.log"),
+                "StandardErrorPath": str(free_logs / "scoped-incremental.err.log"),
+            },
+        )
+
+    # 4. Daily 21:45: macro staging & deduplicated handoff bundle preparation.
+    if free_python and macro_config:
+        free_logs = Path(macro_config).expanduser().resolve().parent / "logs"
+        free_logs.mkdir(parents=True, exist_ok=True)
+        plists["macro_staging_handoff"] = _write_plist(
+            output_dir / "local.ashare-data.free-source-staging.plist",
+            {
+                "Label": "local.ashare-data.free-source-staging",
+                "ProgramArguments": [
+                    str(Path(free_python).expanduser().absolute()),
+                    "-m",
+                    "ashare_data.cli.free_updates",
+                    "run-scheduled",
+                    "--config",
+                    str(Path(macro_config).expanduser().resolve()),
+                    "--execute",
+                ],
+                "StartCalendarInterval": {"Hour": 21, "Minute": 45},
+                "RunAtLoad": False,
+                "ProcessType": "Background",
+                "StandardOutPath": str(free_logs / "free-source-staging.log"),
+                "StandardErrorPath": str(free_logs / "free-source-staging.err.log"),
+            },
+        )
+
+    return plists
+
+
+def setup_collection(
+    *,
+    updater_root,
+    sdk_path,
+    release_root,
+    market_python,
+    output_plist_dir,
+    cmes_raw_root=None,
+    retry_window_days=90,
+    budget_gib=32.0,
+    reserve_gib=50.0,
+    free_python=None,
+    registry_profile=None,
+    dispatcher_script=None,
+    macro_config=None,
+    backfill_now=False,
+    install_launch_agents=False,
+):
+    updater_root = Path(updater_root).expanduser().resolve()
+    resolved_sdk = str(Path(sdk_path).expanduser().resolve())
+    resolved_release = str(Path(release_root).expanduser().resolve())
+    resolved_cmes_raw = str(Path(cmes_raw_root).expanduser().resolve()) if cmes_raw_root else None
+    rebound_existing = (updater_root / "CONFIG.json").exists()
+
+    if rebound_existing:
+        rebind_config(
+            updater_root,
+            {
+                "sdk_path": resolved_sdk,
+                "base_release": {"root": resolved_release, "mode": "current"},
+                "cmes_raw_root": resolved_cmes_raw,
+                "retry_window_days": int(retry_window_days),
+                "budget_bytes": int(budget_gib * 1024**3),
+                "free_reserve_bytes": int(reserve_gib * 1024**3),
+            },
+        )
+    else:
+        init_args = [
+            "init",
+            "--root",
+            str(updater_root),
+            "--sdk-path",
+            resolved_sdk,
+            "--release-root",
+            resolved_release,
+            "--retry-window-days",
+            str(retry_window_days),
+            "--budget-gib",
+            str(budget_gib),
+            "--reserve-gib",
+            str(reserve_gib),
+        ]
+        if resolved_cmes_raw:
+            init_args.extend(["--cmes-raw-root", resolved_cmes_raw])
+        daily_update_cli(init_args)
+
+    store = IncrementStore(updater_root)
+    try:
+        persisted = dict(store.config)
+    finally:
+        store.close()
+
+    plists = render_launch_agents(
+        output_plist_dir,
+        market_python=market_python,
+        updater_root=updater_root,
+        free_python=free_python,
+        registry_profile=registry_profile,
+        dispatcher_script=dispatcher_script,
+        macro_config=macro_config,
+    )
+
+    installed = []
+    if install_launch_agents:
+        agents_home = Path.home() / "Library" / "LaunchAgents"
+        agents_home.mkdir(parents=True, exist_ok=True)
+        uid = str(__import__("os").getuid())
+        for plist_path in plists.values():
+            src = Path(plist_path)
+            dst = agents_home / src.name
+            shutil.copyfile(src, dst)
+            subprocess.run(["launchctl", "bootout", f"gui/{uid}", str(dst)], check=False)
+            subprocess.run(["launchctl", "bootstrap", f"gui/{uid}", str(dst)], check=True)
+            installed.append(str(dst))
+
+    backfill_exit = None
+    if backfill_now:
+        backfill_exit = daily_update_cli(
+            ["run", "--root", str(updater_root), "--due", "--publish-if-mounted"]
+        )
+
+    persisted_base = persisted.get("base_release") or {}
+    return {
+        "prepared_at": datetime.now(ZoneInfo("Asia/Shanghai")).isoformat(),
+        "updater_root": str(updater_root),
+        "rebound_existing_root": rebound_existing,
+        "sdk_path": persisted.get("sdk_path"),
+        "release_root": persisted_base.get("root"),
+        "release_mode": persisted_base.get("mode"),
+        "cmes_raw_root": persisted.get("cmes_raw_root"),
+        "retry_window_days": persisted.get("retry_window_days"),
+        "budget_bytes": persisted.get("budget_bytes"),
+        "free_reserve_bytes": persisted.get("free_reserve_bytes"),
+        "plists": plists,
+        "installed_launch_agents": installed,
+        "backfill_exit_code": backfill_exit,
+    }
+
+
+def main(argv=None):
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--updater-root", required=True)
+    p.add_argument("--sdk-path", required=True)
+    p.add_argument("--release-root", required=True)
+    p.add_argument("--market-python", required=True)
+    p.add_argument("--output-plist-dir", required=True)
+    p.add_argument("--cmes-raw-root")
+    p.add_argument("--retry-window-days", type=int, default=90)
+    p.add_argument("--budget-gib", type=float, default=32.0)
+    p.add_argument("--reserve-gib", type=float, default=50.0)
+    p.add_argument("--free-python")
+    p.add_argument("--registry-profile")
+    p.add_argument("--dispatcher-script")
+    p.add_argument("--macro-config")
+    p.add_argument("--backfill-now", action="store_true")
+    p.add_argument("--install-launch-agents", action="store_true")
+    args = p.parse_args(argv)
+    result = setup_collection(
+        updater_root=args.updater_root,
+        sdk_path=args.sdk_path,
+        release_root=args.release_root,
+        market_python=args.market_python,
+        output_plist_dir=args.output_plist_dir,
+        cmes_raw_root=args.cmes_raw_root,
+        retry_window_days=args.retry_window_days,
+        budget_gib=args.budget_gib,
+        reserve_gib=args.reserve_gib,
+        free_python=args.free_python,
+        registry_profile=args.registry_profile,
+        dispatcher_script=args.dispatcher_script,
+        macro_config=args.macro_config,
+        backfill_now=args.backfill_now,
+        install_launch_agents=args.install_launch_agents,
+    )
+    print(json.dumps(result, ensure_ascii=False, indent=2))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

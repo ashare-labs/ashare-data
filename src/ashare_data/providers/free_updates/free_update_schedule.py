@@ -32,11 +32,15 @@ def scheduled_plan(config_path, *, as_of=None):
                     lookback_days=lookback)
     selected = set(config["rows"])
     days = [r["last_day"] for r in previous if r["excel_row"] in selected]
+    capped_gap = None
     if days:
         gap = (date.fromisoformat(prepared["as_of"])-date.fromisoformat(min(days))).days
         lookback = max(lookback, gap+config.get("overlap_days", 7))
         if lookback > 366:
-            raise ValueError("resume gap exceeds 366 days; use explicit dated backfill batches first")
+            if not config.get("cap_lookback_days", False):
+                raise ValueError("resume gap exceeds 366 days; use explicit dated backfill batches first")
+            capped_gap = gap
+            lookback = 366
         prepared = plan(rows=config["rows"], context=config.get("context"), as_of=as_of,
                         lookback_days=lookback)
     options = {"timeout": config.get("timeout", 60), "max_jobs": config.get("max_jobs", 20),
@@ -55,6 +59,7 @@ def scheduled_plan(config_path, *, as_of=None):
                "lookback_days": lookback, "limits": options,
                "production_publication": False, "timer_installed": False,
                "discontinued_history_only_rows": sorted(discontinued),
+               "lookback_capped_from_gap_days": capped_gap,
                "scope": "explicit contexts; no full-universe coverage claim"}
     return prepared, summary
 
@@ -73,5 +78,5 @@ def run_scheduled(config_path, *, execute=False, as_of=None, progress=None):
         config=json.loads(Path(config_path).read_text())
         if config.get("prepare_handoff") and summary["all_requested_jobs_received"]:
             from ashare_data.providers.free_updates.free_update_handoff import prepare_bundle
-            summary["handoff"]=prepare_bundle(summary["root"],config["rows"],previous=config.get("previous_bundle"),execute=True,resume_latest=True)
+            summary["handoff"]=prepare_bundle(summary["root"],config["rows"],previous=config.get("previous_bundle"),execute=True,resume_latest=True,skip_empty_delta=config.get("skip_empty_delta", True))
     return summary

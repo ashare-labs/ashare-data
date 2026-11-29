@@ -35,20 +35,27 @@ def verify_candidate(store, day, release):
     checked = 0
     with closing(connection(memory="512MB", threads=1)) as db:
         for item in release.files:
-            if item["series_id"] not in (1, 6) or not item["first_date"] <= day <= item["last_date"]:
+            if item["series_id"] not in (1, 6, 7) or not item["first_date"] <= day <= item["last_date"]:
+                continue
+            if day < item.get("scope_start", item["first_date"]) or day > item.get("scope_end", item["last_date"]):
                 continue
             frequency = "1d" if item["table"] == "bars_1d" else "1m"
-            security = securities[item["instrument_id"]]
+            security = securities.get(item["instrument_id"])
+            if not security:
+                continue
             original = store.db.execute("SELECT * FROM observations WHERE trade_date=? AND security=? AND frequency=?",
                                         (day, security, frequency)).fetchall()
+            if not original and item["series_id"] in (1, 7):
+                continue
             def key(row):
                 label = row["label_at"]
                 label = datetime.fromisoformat(label).astimezone(timezone.utc) if label else None
                 return row["source"], label, values(dict(row))
             expected = {key(r) for r in original}
+            sources = "('baostock','sohu','sina','cmes')" if any(r["source"] == "cmes" for r in original) else "('baostock','sohu','sina')"
             rows = db.execute("SELECT source,label_at," + ",".join(FIELDS) +
-                              " FROM read_parquet(?) WHERE trade_date=? AND source IN ('baostock','sohu','sina')",
-                              [str(release.verify(item)), day]).fetchall()
+                              " FROM read_parquet(?) WHERE instrument_id=? AND series_id=? AND trade_date=? AND source IN " + sources,
+                              [str(release.verify(item)), item["instrument_id"], item["series_id"], day]).fetchall()
             actual = {(r[0], r[1], tuple(r[2:])) for r in rows}
             assert len(actual) == len(rows), (security, "duplicate candidate keys/values")
             assert expected == actual, (security, frequency, "candidate key/value differs")

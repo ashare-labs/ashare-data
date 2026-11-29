@@ -281,3 +281,56 @@ def test_shareholder_batch_binds_each_company_reporting_period(tmp_path):
     path.write_text(json.dumps(config))
     with pytest.raises(ValueError, match='explicit report_date'):
         batch.prepare(path, as_of='2026-10-29')
+
+
+def test_relocated_batch_and_financial_profiles_rebind_paths_but_reject_scope_change(tmp_path):
+    obs = tmp_path / "observations"
+    obs.mkdir()
+    old_cfg = {
+        "schema": "ad.security-update-batch.v1",
+        "root": "/old/host/observations",
+        "max_jobs": 10,
+        "rows": [12],
+        "instruments": [{"asset_type": "stock", "symbol": "sh600000"}],
+        "tdx": {"sdk_python": "/old/host/.venv/bin/python", "sdk_sha256": "abc123"},
+    }
+    batch.bind_batch_profile(obs, old_cfg)
+    relocated = dict(
+        old_cfg,
+        root=str(obs),
+        tdx={"sdk_python": str(tmp_path / ".venv/bin/python"), "sdk_sha256": "abc123"},
+    )
+    batch.bind_batch_profile(obs, relocated)
+    assert json.loads((obs / "batch-profile.json").read_text())["root"] == str(obs)
+    assert (obs / "profile-relocations.jsonl").is_file()
+    tampered = dict(relocated, rows=[12, 33])
+    with pytest.raises(ValueError, match="Refusing changed immutable file"):
+        batch.bind_batch_profile(obs, tampered)
+
+    import importlib.util
+    from pathlib import Path
+
+    fin_script = Path(__file__).parents[2] / "scripts" / "run_legacy_financial_scope.py"
+    spec = importlib.util.spec_from_file_location("legacy_fin_scope", fin_script)
+    fin = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(fin)
+    fin_obs = tmp_path / "fin_obs"
+    fin_obs.mkdir()
+    fin_old = {
+        "schema": "ad.legacy-financial-scope.v1",
+        "root": "/old/host/fin_obs",
+        "source_universe": "/old/host/universe.json",
+        "source_universe_sha256": "deadbeef",
+        "symbols": ["sh600000"],
+        "start": "2026-01-01",
+    }
+    fin.bind_financial_profile(fin_obs, fin_old)
+    fin_moved = dict(
+        fin_old,
+        root=str(fin_obs),
+        source_universe=str(tmp_path / "universe.json"),
+    )
+    fin.bind_financial_profile(fin_obs, fin_moved)
+    assert json.loads((fin_obs / "profile.json").read_text())["root"] == str(fin_obs)
+    with pytest.raises(ValueError, match="Refusing changed immutable file"):
+        fin.bind_financial_profile(fin_obs, dict(fin_moved, symbols=["sh600000", "sz000001"]))

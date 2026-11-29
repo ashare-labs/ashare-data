@@ -29,6 +29,8 @@ SCHEMA = "ad-market-release.v1"
 ENGINE = "1.4.3"
 DISPOSITIONS = ("adopted", "equal_duplicate", "resolved_unused", "quarantined", "format_rejected")
 FIELDS = ("open_price", "high_price", "low_price", "close_price", "volume_shares", "turnover_cny")
+BAR_TABLES = {"bars_1d", "bars_1m", "bars_5m", "bars_15m", "bars_30m", "bars_60m"}
+MINUTE_TABLES = BAR_TABLES - {"bars_1d"}
 
 # Reuse only immutable bytes, never the caller-mutable parsed manifest/files.
 # The existing opt-in verification-cache trust model also covers this process-local
@@ -361,30 +363,43 @@ class ReleaseWriter:
                 require(financial_objects(prior) <= financial_objects(manifest),
                         "FIN_CONTRACT", "Previously published financial table set must be retained")
         release_id = (parent or 0) + 1
-        inherited = {}
+        inherited_objects = set()
         if old and not verify_unchanged:
             prior_release = MarketRelease(self.root, parent, expected_manifest_sha256=old["sha256"])
-            inherited = {(f["table"], f["series_id"], f["instrument_id"]): f for f in prior_release.files}
-        seen = set()
+            inherited_objects = {
+                (f["path"], f["sha256"], f["bytes"]) for f in prior_release.files
+            }
+        seen, verified_objects = {}, set()
         for item in manifest["files"]:
             key = (item["table"], item["series_id"], item["instrument_id"])
-            require(
-                key not in seen,
-                "MARKET_PARTITION_OVERLAP",
-                "Exactly one complete instrument chunk per series/table in a release",
+            interval = (
+                item.get("scope_start", "0001-01-01"),
+                item.get("scope_end", "9999-12-31"),
             )
-            seen.add(key)
+            require(
+                interval[0] <= interval[1],
+                "MARKET_PARTITION_RANGE",
+                "Invalid logical date scope",
+            )
+            require(
+                all(interval[1] < start or interval[0] > end for start, end in seen.get(key, [])),
+                "MARKET_PARTITION_OVERLAP",
+                "Exactly one complete instrument chunk per series/table or non-overlapping date scopes",
+            )
+            seen.setdefault(key, []).append(interval)
             require(
                 item["key_value_mismatches"] == 0 and item["duplicate_keys"] == 0,
                 "MARKET_RECONCILIATION",
                 "Unverified chunk",
             )
-            if inherited.get(key) != item:
+            object_key = (item["path"], item["sha256"], item["bytes"])
+            if object_key not in inherited_objects and object_key not in verified_objects:
                 require(
                     sha_file(self.root / item["path"]) == item["sha256"],
                     "MARKET_INTEGRITY",
                     "Cannot publish a changed object",
                 )
+                verified_objects.add(object_key)
         for source, count in manifest["input_dispositions"].items():
             require(
                 count["input_rows"] == sum(count.get(k, 0) for k in DISPOSITIONS),
@@ -406,8 +421,13 @@ class ReleaseWriter:
                 db.execute("ATTACH DATABASE ? AS previous",
                            (prior_metadata.as_uri() + "?mode=ro&immutable=1",))
                 present = {r[0] for r in db.execute("SELECT name FROM main.sqlite_master")}
+                previous_tables = {
+                    r[0] for r in db.execute("SELECT name FROM previous.sqlite_master WHERE type='table'")
+                }
                 for table in ("release_issuers", "release_issuer_instruments", "source_assets",
                               "data_batches", "batch_inputs", "source_aliases", "release_identifiers"):
+                    if table not in previous_tables:
+                        continue
                     require(table in present, "FIN_METADATA", "Preserve financial metadata table " + table)
                     columns = ("security,instrument_id" if table == "release_identifiers" else
                                ",".join(r[1] for r in db.execute("PRAGMA previous.table_info(" + table + ")")))
@@ -665,11 +685,13 @@ class MarketRelease:
             and (series_id is None or r["series_id"] == series_id)
             and r["first_date"] <= end_s
             and r["last_date"] >= start_s
+            and r.get("scope_start", r["first_date"]) <= end_s
+            and r.get("scope_end", r["last_date"]) >= start_s
         ]
 
     def read(self, table, security, start, end, *, series_id=None):
         require(
-            table in {"bars_1d", "bars_1m"}, "MARKET_TABLE", "Choose a logical market fact table"
+            table in BAR_TABLES, "MARKET_TABLE", "Choose a logical market fact table"
         )
         require(
             security in self.identifiers, "MARKET_SECURITY", "Unknown frozen security identifier"
@@ -684,15 +706,35 @@ class MarketRelease:
         try:
             # Different series can retain different physical numeric representations.
             # A SQL union of DOUBLE and DECIMAL silently rounds decimal source values.
-            unique = {(item["path"], item["series_id"]): item for item in items}
+            unique = {
+                (
+                    item["path"],
+                    item["series_id"],
+                    item.get("scope_start", "0001-01-01"),
+                    item.get("scope_end", "9999-12-31"),
+                ): item
+                for item in items
+            }
             for item in unique.values():
                 path = str(self.verify(item))
+                params = [path, start, end, instrument_id, item["series_id"]]
+                scope_filter = ""
+                if "scope_start" in item or "scope_end" in item:
+                    scope_filter = " AND trade_date BETWEEN CAST(? AS DATE) AND CAST(? AS DATE)"
+                    params.extend(
+                        [
+                            item.get("scope_start", item["first_date"]),
+                            item.get("scope_end", item["last_date"]),
+                        ]
+                    )
                 cursor = c.execute(
                     "SELECT * FROM read_parquet(?) WHERE "
                     + column
-                    + " BETWEEN ? AND ? AND instrument_id=? AND series_id=? ORDER BY "
+                    + " BETWEEN ? AND ? AND instrument_id=? AND series_id=?"
+                    + scope_filter
+                    + " ORDER BY "
                     + column,
-                    [path, start, end, instrument_id, item["series_id"]],
+                    params,
                 )
                 names = [r[0] for r in c.description]
                 while batch := cursor.fetchmany(4096):
@@ -701,13 +743,51 @@ class MarketRelease:
         finally:
             c.close()
 
+    def _scoped_relation(self, items, series_id):
+        verified_by_path = {
+            path_key: sql_literal(self.verify(f))
+            for path_key, f in {f["path"]: f for f in items}.items()
+        }
+        paths = ",".join(verified_by_path.values())
+        has_scopes = any("scope_start" in f or "scope_end" in f for f in items)
+        if not has_scopes:
+            selected_ids = sorted({f["instrument_id"] for f in items})
+            scope = " WHERE instrument_id IN (" + ",".join(map(str, selected_ids)) + ")"
+            scope += " AND series_id=" + str(series_id)
+            return "(SELECT * FROM read_parquet([" + paths + "], union_by_name=true)" + scope + ")"
+        rows = ",".join(
+            "("
+            + ",".join(
+                [
+                    verified_by_path[f["path"]],
+                    str(int(f["instrument_id"])),
+                    sql_literal(f.get("scope_start", f["first_date"])),
+                    sql_literal(f.get("scope_end", f["last_date"])),
+                ]
+            )
+            + ")"
+            for f in items
+        )
+        return (
+            "(SELECT _p.* EXCLUDE (_chunk_filename) FROM read_parquet(["
+            + paths
+            + "], union_by_name=true, filename='_chunk_filename') _p JOIN (VALUES "
+            + rows
+            + ") AS _s(_path, _iid, _first, _last) ON _p._chunk_filename = _s._path "
+            "AND _p.instrument_id = _s._iid "
+            "AND _p.trade_date BETWEEN CAST(_s._first AS DATE) AND CAST(_s._last AS DATE) "
+            "WHERE _p.series_id="
+            + str(series_id)
+            + ")"
+        )
+
     def sql(self, *, tables=("bars_1d", "bars_1m"), securities=None, include_market_evidence=True):
-        """Open the two logical fact views over this exact manifest, with explicit paths.
+        """Open the logical fact views over this exact manifest, with explicit paths.
 
         Caller owns the returned in-memory connection. Restrict securities for bounded
         research; whole-market access verifies all selected immutable objects once.
         """
-        require(set(tables) <= {"bars_1d", "bars_1m"}, "MARKET_TABLE", "Unknown fact table")
+        require(set(tables) <= BAR_TABLES, "MARKET_TABLE", "Unknown fact table")
         ids = {self.identifiers[s] for s in securities} if securities is not None else None
         c = connection()
         c.execute(
@@ -729,17 +809,11 @@ class MarketRelease:
                 ]
             require(bool(items), "MARKET_EMPTY_SCOPE", "No files in the requested table/scope")
             if table == "bars_1d" and len({f["series_id"] for f in items}) == 1:
-                paths = ",".join(sql_literal(self.verify(f))
-                                 for f in {f["path"]: f for f in items}.values())
-                selected_ids = sorted({f["instrument_id"] for f in items})
-                scope = " WHERE instrument_id IN (" + ",".join(map(str, selected_ids)) + ")"
-                scope += " AND series_id=" + str(items[0]["series_id"])
                 c.execute(
                     "CREATE VIEW market."
                     + table
-                    + " AS SELECT * FROM read_parquet(["
-                    + paths
-                    + "], union_by_name=true)" + scope
+                    + " AS SELECT * FROM "
+                    + self._scoped_relation(items, items[0]["series_id"])
                 )
                 continue
             # Mixed physical series use lossless tagged numeric values. Consumers
@@ -747,12 +821,7 @@ class MarketRelease:
             parts = []
             for series_id in sorted({f["series_id"] for f in items}):
                 selected = [f for f in items if f["series_id"] == series_id]
-                paths = ",".join(sql_literal(self.verify(f))
-                                 for f in {f["path"]: f for f in selected}.values())
-                selected_ids = sorted({f["instrument_id"] for f in selected})
-                scope = " WHERE instrument_id IN (" + ",".join(map(str, selected_ids)) + ")"
-                scope += " AND series_id=" + str(series_id)
-                relation = "read_parquet([" + paths + "], union_by_name=true)"
+                relation = self._scoped_relation(selected, series_id)
                 types = dict(
                     (r[0], r[1]) for r in c.execute("DESCRIBE SELECT * FROM " + relation).fetchall()
                 )
@@ -760,7 +829,7 @@ class MarketRelease:
                     "series_id",
                     "instrument_id",
                     "trade_date",
-                    *(["label_at"] if table == "bars_1m" else []),
+                    *(["label_at"] if table in MINUTE_TABLES else []),
                     "batch_id",
                     "volume_shares",
                 ]
@@ -774,7 +843,7 @@ class MarketRelease:
                         + ") AS UNION(binary_value DOUBLE, fixed_value DECIMAL(38,12))) AS "
                         + field
                     )
-                parts.append("SELECT " + ",".join(columns) + " FROM " + relation + scope)
+                parts.append("SELECT " + ",".join(columns) + " FROM " + relation)
             c.execute("CREATE VIEW market." + table + " AS " + " UNION ALL ".join(parts))
         if include_market_evidence:
             checks = [

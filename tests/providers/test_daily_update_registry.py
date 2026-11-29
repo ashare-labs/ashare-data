@@ -348,3 +348,53 @@ def test_monthly_published_series_does_not_refetch_every_day_and_resumes_next_mo
     assert not m.run(p,execute=True,clock=lambda:now+timedelta(days=1),runner=runner,usage_reader=empty_usage)['work']
     m.run(p,execute=True,clock=lambda:now.replace(month=11,day=1),runner=runner,usage_reader=empty_usage)
     assert calls==['2026-10-29','2026-11-01']
+
+
+def test_weekly_and_monthly_incomplete_settled_retries_next_day_and_unblocks_dependents(setup):
+    m, p, c, now = setup
+    c["items"][0]["frequency"] = "monthly"
+    c["items"][1]["depends_on"] = ["quotes"]
+    p.write_text(json.dumps(c))
+    calls = []
+
+    def runner(item, day, jobs, output):
+        calls.append((item["id"], day))
+        if item["id"] == "quotes" and day == "2026-10-29":
+            return dict(complete=False, settled=True)
+        return dict(complete=True, settled=True)
+
+    day1 = m.run(p, execute=True, clock=lambda: now, runner=runner, usage_reader=empty_usage)
+    assert calls == [("quotes", "2026-10-29")]
+    assert day1["items"]["quotes"]["settled"] and not day1["items"]["quotes"]["complete"]
+    assert day1["items"]["quotes"]["incomplete_reason"] == "daily_attempts_exhausted"
+    assert day1["health"]["incomplete_ids"] == ["quotes"]
+    assert day1["health"]["dependency_blocked_ids"] == ["news"]
+    # Same day repeat does not spin after daily attempts settled.
+    same_day = m.run(p, execute=True, clock=lambda: now, runner=runner, usage_reader=empty_usage)
+    assert not same_day["work"]
+    # Next day within the same month retries the incomplete monthly profile and unblocks dependents.
+    day2 = m.run(
+        p,
+        execute=True,
+        clock=lambda: now + timedelta(days=1),
+        runner=runner,
+        usage_reader=empty_usage,
+    )
+    assert calls == [("quotes", "2026-10-29"), ("quotes", "2026-10-30"), ("news", "2026-10-30")]
+    assert day2["health"]["complete_ids"] == ["quotes", "news"]
+    assert (Path(c["root"]) / "health-summary.json").is_file()
+
+
+def test_retry_later_prevents_same_invocation_spin_on_failed_items(setup):
+    m, p, c, now = setup
+    c["items"] = c["items"][:1]
+    p.write_text(json.dumps(c))
+    calls = []
+
+    def runner(item, day, jobs, output):
+        calls.append((item["id"], day))
+        return dict(complete=False, settled=False, retry_later=True)
+
+    res = m.run(p, execute=True, clock=lambda: now, runner=runner, usage_reader=empty_usage)
+    assert calls == [("quotes", "2026-10-29")]
+    assert not res["items"]["quotes"]["settled"] and not res["items"]["quotes"]["complete"]

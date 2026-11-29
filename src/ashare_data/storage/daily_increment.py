@@ -1,7 +1,8 @@
 """Durable per-security/day progress for finite public-source updates."""
 
-from collections import Counter
-from contextlib import contextmanager
+from collections import Counter, OrderedDict
+from contextlib import closing, contextmanager
+from datetime import datetime, timezone
 import fcntl
 import hashlib
 import json
@@ -11,7 +12,13 @@ import shutil
 import sqlite3
 
 from ashare_data.providers.baostock_receipt.capture import utc_now
-from ashare_data.storage.market_release import FIELDS, MarketRelease, atomic_write, canonical
+from ashare_data.storage.market_release import (
+    FIELDS,
+    MarketRelease,
+    atomic_write,
+    canonical,
+    connection,
+)
 
 SCHEMA = "ad-daily-increment.v1"
 SQL = """
@@ -40,7 +47,255 @@ CREATE TABLE IF NOT EXISTS events(id INTEGER PRIMARY KEY,at TEXT,kind TEXT,body 
 CREATE TABLE IF NOT EXISTS calendar(day TEXT PRIMARY KEY,is_open INTEGER,source TEXT);
 """
 FINAL_JOBS = {"done", "not_applicable"}
-COMPLETE_COVERAGE = {"complete", "suspended", "not_applicable", "no_factor_event"}
+COMPLETE_COVERAGE = {"complete", "suspended", "not_applicable", "no_factor_event", "baseline_covered"}
+
+
+def resolve_base_release(binding, *, require_mounted=False):
+    if not binding:
+        return None
+    root = Path(binding["root"]).expanduser()
+    if not (root / "CURRENT.json").exists():
+        if require_mounted:
+            raise FileNotFoundError(f"Base MarketRelease not available at {root}")
+        return None
+    if binding.get("mode") == "current" or binding.get("release_id") is None:
+        return MarketRelease(root)
+    return MarketRelease(
+        root,
+        binding["release_id"],
+        expected_manifest_sha256=binding.get("manifest_sha256"),
+    )
+
+
+_OBSERVED_DATES_CACHE = OrderedDict()
+
+
+def release_observed_dates(release, *, start_date=None, end_date=None):
+    """Query actual published (instrument_id, trade_date) presence and 240-bar 1m completeness."""
+    empty = {
+        "bars_1d": set(),
+        "bars_1m": set(),
+        "complete_1m": set(),
+        "partial_1m": {},
+        "daily_suspended": set(),
+        "days_by_table": {"bars_1d": {}, "bars_1m": {}},
+        "complete_days_1m": {},
+        "series_by_key": {},
+        "regular_1m_by_series": {},
+    }
+    if release is None:
+        return empty
+    start_s = str(start_date)[:10] if start_date else "0001-01-01"
+    end_s = str(end_date)[:10] if end_date else "9999-12-31"
+    cache_key = (str(release.root), release.release_id, release.sha256, start_s, end_s)
+    if cache_key in _OBSERVED_DATES_CACHE:
+        _OBSERVED_DATES_CACHE.move_to_end(cache_key)
+        return _OBSERVED_DATES_CACHE[cache_key]
+
+    by_table = {"bars_1d": set(), "bars_1m": set()}
+    complete_1m = set()
+    partial_1m = {}
+    daily_suspended = set()
+    days_by_table = {"bars_1d": {}, "bars_1m": {}}
+    complete_days_1m = {}
+    series_by_key = {}
+    regular_1m_by_series = {}
+    regular_1m_totals = {}
+    regular_slot_expr = (
+        "extract('second' FROM timezone('Asia/Shanghai', label_at)) = 0 AND ("
+        "(extract('hour' FROM timezone('Asia/Shanghai', label_at)) * 60 + "
+        "extract('minute' FROM timezone('Asia/Shanghai', label_at))) BETWEEN 571 AND 690 OR "
+        "(extract('hour' FROM timezone('Asia/Shanghai', label_at)) * 60 + "
+        "extract('minute' FROM timezone('Asia/Shanghai', label_at))) BETWEEN 781 AND 900)"
+    )
+    with closing(connection(memory="256MB", threads=2)) as c:
+        for table in ("bars_1d", "bars_1m"):
+            selected = [
+                f
+                for f in release.files
+                if f["table"] == table
+                and f["first_date"] <= end_s
+                and f["last_date"] >= start_s
+                and f.get("scope_start", f["first_date"]) <= end_s
+                and f.get("scope_end", f["last_date"]) >= start_s
+            ]
+            if not selected:
+                continue
+            for series_id in sorted({f["series_id"] for f in selected}):
+                s_items = [f for f in selected if f["series_id"] == series_id]
+                relation = release._scoped_relation(s_items, series_id)
+                if table == "bars_1d":
+                    cols = {
+                        r[0]
+                        for r in c.execute("DESCRIBE SELECT * FROM " + relation).fetchall()
+                    }
+                    susp_expr = (
+                        "max(CASE WHEN CAST(tradestatus AS VARCHAR) = '0' THEN 1 ELSE 0 END)"
+                        if "tradestatus" in cols
+                        else "0"
+                    )
+                    rows = c.execute(
+                        "SELECT instrument_id, CAST(trade_date AS VARCHAR), count(*), "
+                        + susp_expr
+                        + " FROM "
+                        + relation
+                        + " WHERE trade_date BETWEEN CAST(? AS DATE) AND CAST(? AS DATE) "
+                        "GROUP BY instrument_id, trade_date",
+                        [start_s, end_s],
+                    ).fetchall()
+                    for iid, d_str, _cnt, is_susp in rows:
+                        day_iso = str(d_str)[:10]
+                        iid_int = int(iid)
+                        by_table["bars_1d"].add((iid_int, day_iso))
+                        days_by_table["bars_1d"].setdefault(day_iso, set()).add(iid_int)
+                        series_by_key.setdefault(("bars_1d", iid_int, day_iso), set()).add(
+                            int(series_id)
+                        )
+                        if is_susp:
+                            daily_suspended.add((iid_int, day_iso))
+                else:
+                    rows = c.execute(
+                        "SELECT instrument_id, CAST(trade_date AS VARCHAR), count(*), "
+                        "count(DISTINCT label_at) FILTER (WHERE "
+                        + regular_slot_expr
+                        + ") FROM "
+                        + relation
+                        + " WHERE trade_date BETWEEN CAST(? AS DATE) AND CAST(? AS DATE) "
+                        "GROUP BY instrument_id, trade_date",
+                        [start_s, end_s],
+                    ).fetchall()
+                    for iid, d_str, _total_cnt, reg_cnt in rows:
+                        day_iso = str(d_str)[:10]
+                        iid_int = int(iid)
+                        reg_int = int(reg_cnt)
+                        by_table["bars_1m"].add((iid_int, day_iso))
+                        days_by_table["bars_1m"].setdefault(day_iso, set()).add(iid_int)
+                        series_by_key.setdefault(("bars_1m", iid_int, day_iso), set()).add(
+                            int(series_id)
+                        )
+                        regular_1m_by_series[(iid_int, day_iso, int(series_id))] = reg_int
+                        if reg_int > regular_1m_totals.get((iid_int, day_iso), -1):
+                            regular_1m_totals[(iid_int, day_iso)] = reg_int
+    for (iid_int, day_iso), reg_int in regular_1m_totals.items():
+        if reg_int >= 240:
+            complete_1m.add((iid_int, day_iso))
+            complete_days_1m.setdefault(day_iso, set()).add(iid_int)
+        else:
+            partial_1m[(iid_int, day_iso)] = reg_int
+
+    result = {
+        "bars_1d": by_table["bars_1d"],
+        "bars_1m": by_table["bars_1m"],
+        "complete_1m": complete_1m,
+        "partial_1m": partial_1m,
+        "daily_suspended": daily_suspended,
+        "days_by_table": days_by_table,
+        "complete_days_1m": complete_days_1m,
+        "series_by_key": series_by_key,
+        "regular_1m_by_series": regular_1m_by_series,
+    }
+    _OBSERVED_DATES_CACHE[cache_key] = result
+    while len(_OBSERVED_DATES_CACHE) > 8:
+        _OBSERVED_DATES_CACHE.popitem(last=False)
+    return result
+
+
+def baseline_cutoffs(release):
+    by_instrument = {}
+    spans = {"bars_1d": {}, "bars_1m": {}}
+    equity_ids = set()
+    daily_min = daily_max = None
+    minute_min = minute_max = None
+    if release is None:
+        return {
+            "by_instrument": by_instrument,
+            "spans": spans,
+            "equity_ids": equity_ids,
+            "daily_first_date": None,
+            "daily_last_date": None,
+            "minute_first_date": None,
+            "minute_last_date": None,
+        }
+    for sid, iid in release.identifiers.items():
+        info = release.instruments.get(sid, {})
+        if info.get("asset_class", "equity") == "equity" and (
+            sid.endswith((".XSHG", ".XSHE", ".BJ", ".XBSE", ".XBEI")) or sid.startswith("BJ.")
+        ):
+            equity_ids.add(int(iid))
+    for item in release.files:
+        table = item["table"]
+        if table not in {"bars_1d", "bars_1m"}:
+            continue
+        first = item.get("scope_start", item["first_date"])
+        last = item.get("scope_end", item["last_date"])
+        iid = int(item["instrument_id"])
+        key = (table, iid)
+        if last > by_instrument.get(key, ""):
+            by_instrument[key] = last
+        prev_span = spans[table].get(iid)
+        spans[table][iid] = (
+            min(prev_span[0], first) if prev_span else first,
+            max(prev_span[1], last) if prev_span else last,
+        )
+        if table == "bars_1d" and item["series_id"] == 1:
+            daily_min = first if daily_min is None or first < daily_min else daily_min
+            daily_max = last if daily_max is None or last > daily_max else daily_max
+        elif table == "bars_1m":
+            minute_min = first if minute_min is None or first < minute_min else minute_min
+            minute_max = last if minute_max is None or last > minute_max else minute_max
+    if not equity_ids:
+        equity_ids = set(spans["bars_1d"]) | set(spans["bars_1m"])
+    return {
+        "by_instrument": by_instrument,
+        "spans": spans,
+        "equity_ids": equity_ids,
+        "daily_first_date": daily_min,
+        "daily_last_date": daily_max,
+        "minute_first_date": minute_min,
+        "minute_last_date": minute_max,
+    }
+
+
+def rebind_config(root, updates):
+    """Safely update mutable host/environment bindings on an existing IncrementStore."""
+    root = Path(root).expanduser().resolve()
+    if (root / "CURRENT.json").exists() or (root / "daily.sqlite3").exists():
+        raise ValueError("Use a dedicated increment root, never a market or source library")
+    config_path = root / "CONFIG.json"
+    if not config_path.is_file():
+        raise FileNotFoundError(f"CONFIG.json not found at {root}")
+    store = IncrementStore(root)
+    try:
+        with store.writer():
+            before = dict(store.config)
+            merged = dict(before)
+            for key, val in updates.items():
+                if val is not None or key in {"cmes_raw_root", "seed_directory", "base_release"}:
+                    merged[key] = val
+            merged["schema"] = SCHEMA
+            new_base = resolve_base_release(merged.get("base_release"))
+            if new_base is not None:
+                with new_base.metadata() as mdb:
+                    base_ids = dict(
+                        mdb.execute("SELECT security, instrument_id FROM release_instruments").fetchall()
+                    )
+                for row in store.db.execute("SELECT security, instrument_id FROM instruments"):
+                    if row["security"] in base_ids and base_ids[row["security"]] != row["instrument_id"]:
+                        raise ValueError(
+                            f"Instrument ID mismatch on {row['security']} against rebound MarketRelease"
+                        )
+            if merged != before:
+                audit = {
+                    "updated_at": datetime.now(timezone.utc).isoformat(),
+                    "previous": {k: before.get(k) for k in updates},
+                    "current": {k: merged.get(k) for k in updates},
+                }
+                with (root / "config-relocations.jsonl").open("ab") as log:
+                    log.write(canonical(audit) + b"\n")
+                atomic_write(config_path, canonical(merged))
+            return merged
+    finally:
+        store.close()
 
 
 def initialize(root, config):
@@ -128,21 +383,22 @@ class IncrementStore:
         return identifier
 
     def seed(self, inventory):
-        if self.db.execute("SELECT count(*) FROM instruments").fetchone()[0]:
+        base = resolve_base_release(self.config.get("base_release"))
+        existing_count = self.db.execute("SELECT count(*) FROM instruments").fetchone()[0]
+        if existing_count and base is None:
             return
         with self.db:
-            binding = self.config.get("base_release")
-            if binding:
-                base = MarketRelease(binding["root"], binding["release_id"],
-                                     expected_manifest_sha256=binding["manifest_sha256"])
+            if base is not None:
                 with base.metadata() as db:
                     for row in db.execute("SELECT * FROM release_instruments ORDER BY instrument_id"):
-                        self.instrument(row["security"], name=row["name"], instrument_id=row["instrument_id"],
-                                        body={"base_release": base.receipt()})
-            for row in inventory:
-                if self.db.execute("SELECT 1 FROM instruments WHERE security=?", (row["security"],)).fetchone() is None:
-                    self.instrument(row["security"], body=row)
-            self.event("seeded_historical_identities", {"count": self.db.execute("SELECT count(*) FROM instruments").fetchone()[0]})
+                        if self.db.execute("SELECT 1 FROM instruments WHERE security=?", (row["security"],)).fetchone() is None:
+                            self.instrument(row["security"], name=row["name"], instrument_id=row["instrument_id"],
+                                            body={"base_release": base.receipt()})
+            if not existing_count:
+                for row in inventory:
+                    if self.db.execute("SELECT 1 FROM instruments WHERE security=?", (row["security"],)).fetchone() is None:
+                        self.instrument(row["security"], body=row)
+                self.event("seeded_historical_identities", {"count": self.db.execute("SELECT count(*) FROM instruments").fetchone()[0]})
 
     def plan(self, day, members, basics=()):
         from ashare_data.providers.daily_sources import equity_security

@@ -116,6 +116,39 @@ def prepare(profile, *, as_of=None):
     return root, config, prepared, limits
 
 
+def _scope_identity(config):
+    value = {k: v for k, v in config.items() if k != "root"}
+    if isinstance(value.get("tdx"), dict):
+        value["tdx"] = {
+            k: v for k, v in value["tdx"].items() if k not in {"sdk_python", "sdk_sha256"}
+        }
+    return value
+
+
+def bind_batch_profile(root, config):
+    target = root / "batch-profile.json"
+    body = encoded(config)
+    if not target.exists():
+        immutable(target, body)
+        return
+    if target.read_bytes() == body:
+        return
+    existing = json.loads(target.read_text())
+    if _scope_identity(existing) != _scope_identity(config):
+        immutable(target, body)
+        return
+    relocation = {
+        "relocated_at": datetime.now(timezone.utc).isoformat(),
+        "previous_root": existing.get("root"),
+        "current_root": config.get("root"),
+        "previous_sdk_python": (existing.get("tdx") or {}).get("sdk_python"),
+        "current_sdk_python": (config.get("tdx") or {}).get("sdk_python"),
+    }
+    with (root / "profile-relocations.jsonl").open("ab") as log:
+        log.write(encoded(relocation) + b"\n")
+    atomic(target, body)
+
+
 def snapshot_scope(job):
     """Date windows select rows; they must not fork the security's history chain."""
     return {k: job[k] for k in ("function", "mode", "timezone", "implementation_sha256")} | {
@@ -145,7 +178,7 @@ def run(profile, *, execute=False, as_of=None, max_jobs=None, progress=None):
         except BlockingIOError:
             raise RuntimeError("security batch already running") from None
         try:
-            immutable(root / "batch-profile.json", encoded(config))
+            bind_batch_profile(root, config)
             queue = root / "batch-plans" / (prepared["as_of"]+"-"+digest(prepared)+".json")
             queue.parent.mkdir(exist_ok=True)
             immutable(queue, encoded(prepared))

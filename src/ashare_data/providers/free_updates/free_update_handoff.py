@@ -49,7 +49,7 @@ def read_bundle(path, *, verify_parent=True):
     return manifest,state
 
 
-def prepare_bundle(root, rows, *, previous=None, execute=False, resume_latest=False):
+def prepare_bundle(root, rows, *, previous=None, execute=False, resume_latest=False, skip_empty_delta=False):
     from ashare_data.storage.free_updates import connect, writer
     root=Path(root).resolve()
     require(rows and len(set(rows))==len(rows),"handoff needs distinct explicit rows")
@@ -98,7 +98,18 @@ def prepare_bundle(root, rows, *, previous=None, execute=False, resume_latest=Fa
         # Compare with the last snapshot, not first_seen: reverting to an older
         # value is still a new revision and must be delivered again.
         delta=[r for r in snapshot if before.get(r["key"])!=r["payload_sha256"]]
-        if previous_manifest and previous_manifest["checks"]==checks and not delta:
+        same_definitions=(
+            previous_manifest is not None
+            and [
+                {k: c[k] for k in ("excel_row", "function", "semantics", "source_history_trial")}
+                for c in previous_manifest["checks"]
+            ]
+            == [
+                {k: c[k] for k in ("excel_row", "function", "semantics", "source_history_trial")}
+                for c in checks
+            ]
+        )
+        if previous_manifest and not delta and (previous_manifest["checks"]==checks or (skip_empty_delta and same_definitions)):
             return {"bundle_id":previous_manifest["bundle_id"],"path":str(root/"outbox"/previous_manifest["bundle_id"]),
                 "menu_rows":sorted(rows),"snapshot_records":len(snapshot),"delta_records":0,
                 "dry_run":not execute,"production_published":False,"timer_installed":False,
