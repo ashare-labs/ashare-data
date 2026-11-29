@@ -5,12 +5,14 @@ proof of all action types or historical announcement visibility. Its imported
 query range, capture, parse counts and quarantine counts must support the window.
 """
 
-from decimal import Decimal
+from datetime import datetime
 import json
 
-from ashare_data.corporate_actions.history import CorporateHistoryView, DATE_FIELDS, VALUE_FIELDS
+from ashare_data.corporate_actions.history import CorporateHistoryView, DATE_FIELDS, VALUE_FIELDS, TZ
 from ashare_data.corporate_actions.identity import associate_actions
-from ashare_data.corporate_actions.coverage import LEGACY_ROLES, declared_tables
+from ashare_data.corporate_actions.coverage import (
+    ACTION_ROLES, LEGACY_ROLES, ROLES, covered_roles, declared_tables,
+)
 from ashare_data.storage.market_release import MarketRelease
 
 _CMES_EXCLUDED_STAGES = frozenset({
@@ -120,16 +122,33 @@ class ReleasedCorporateView(CorporateHistoryView):
             )
             observations.append(observation)
         if isinstance(getattr(reader, "release", None), MarketRelease):
-            # Compare normal corporate sources first. Newly acquired observations fill
-            # unrepresented events, rather than reinterpret the frozen CMES baseline.
-            known = {(v["security"], v["type"], v["fields"].get("ex_date")) for v in observations}
-            for row in reader.release.scheduled_facts().distributions(
+            scheduled = reader.release.scheduled_facts()
+            for row in scheduled.action_coverage(securities, end, as_of="9999-12-30T00:00:00+00:00"):
+                scope = _scheduled_action_coverage(row, start, end)
+                if scope:
+                    self._data["source_coverage"][scope["source_coverage_id"]] = scope
+            # A later verified source can supply missing settlement dates for the exact
+            # same record/ex-date; it never replaces an existing baseline value.
+            known = {}
+            for item in observations:
+                known.setdefault((item["security"], item["type"], item["fields"].get("ex_date")), []).append(item)
+            for row in scheduled.distributions(
                 securities, as_of="9999-12-30T00:00:00+00:00"
             ):
                 native = row["body"]
                 security, source = row["security"], row["source"]
-                if (security, native["type"], row["effective_date"]) in known:
-                    continue
+                earlier = known.get((security, native["type"], row["effective_date"]))
+                if earlier:
+                    fields = native["fields"]
+                    record = fields.get("record_date")
+                    matches = [item["fields"] for item in earlier if record and item["fields"].get("record_date") == record]
+                    if len(matches) != 1:
+                        continue
+                    additions = {k: fields[k] for k in ("payment_date", "share_credit_date", "new_shares_tradable_date")
+                                 if fields.get(k) and matches[0].get(k) is None}
+                    if not additions:
+                        continue
+                    native = {**native, "fields": {"ex_date": fields["ex_date"], "record_date": record, **additions}}
                 source_id = "scheduled:" + source + ":" + security
                 observation = dict(
                     native, observation_id=row["record_sha256"], security=security,
@@ -146,9 +165,17 @@ class ReleasedCorporateView(CorporateHistoryView):
             for x in reader.release.manifest.get("evidence", [])
         ):
             for item in _cmes_window_coverage(
-                reader.release, securities, start, end, observations, cmes_counts
+                reader.release, securities, start, end, cmes_counts
             ):
                 self._data["source_coverage"][item["source_coverage_id"]] = item
+
+    def _required_corporate_roles(self, sources, start, end):
+        # A verified scheduled dividend/rights ledger can stand alone for the
+        # distribution model; it does not attest capital structure or share counts.
+        if any(v["kind"] == "scheduled_sina_actions" and ACTION_ROLES <= covered_roles(v, start, end)
+               for v in sources.values()):
+            return ACTION_ROLES
+        return ROLES
 
     def coverage(self, securities, *, start, end):
         result = super().coverage(securities, start=start, end=end)
@@ -177,7 +204,7 @@ def _observation(row, native):
         record_date = row.get("record_date")
         payment_date = row.get("payment_date")
         tradable_date = row.get("shares_tradable_date")
-        credit_date = None
+        credit_date = row.get("share_credit_date")
         announcement_date = row.get("implementation_announcement_date") or row.get("announcement_date")
         if row.get("event_type") == "distribution":
             if gross_cash is None and row.get("source") == "cmes":
@@ -186,12 +213,6 @@ def _observation(row, native):
                 bonus_ratio = "0"
             if cap_ratio is None and row.get("source") == "cmes":
                 cap_ratio = "0"
-            if row.get("source") == "cmes" and ex_date is not None:
-                payment_date = payment_date or ex_date
-                announcement_date = announcement_date or ex_date
-                if Decimal(str(bonus_ratio or "0")) > 0 or Decimal(str(cap_ratio or "0")) > 0:
-                    tradable_date = tradable_date or ex_date
-                    credit_date = tradable_date or ex_date
         fields = {
             "announcement_date": announcement_date,
             "plan_announcement_date": row.get("announcement_date") or announcement_date,
@@ -214,11 +235,62 @@ def _observation(row, native):
     )
 
 
-def _cmes_window_coverage(release, securities, start, end, observations, cmes_counts):
+def _scheduled_action_coverage(row, start, end):
+    body = row["body"]
+    source = body.get("source_scope") or {}
+    if (body.get("state") not in {"complete", "provider_reported_empty"}
+            or body.get("action_identity_complete") is not True
+            or source.get("source_status") != "parsed_provider_tables"
+            or not (body.get("window_start", "9999") <= start <= end <= body.get("window_end", "0000"))
+            or datetime.fromisoformat(row["observed_at"]).astimezone(TZ).date().isoformat() < end):
+        return None
+    states = source.get("table_states") or {}
+    tables = {}
+    for role, table in (("distributions", "sharebonus_1"), ("rights_issues", "sharebonus_2")):
+        state = states.get(table) or {}
+        tables[role] = dict(source_table=table, row_count=state.get("business_rows"), state=state.get("state"),
+                            explicit_empty_marker=state.get("explicit_empty_marker"))
+    declaration = dict(schema="ad.corporate-coverage.v1", start=body["window_start"],
+                       end=body["window_end"], tables=tables)
+    if not declared_tables(declaration):
+        return None
+    return dict(security=row["security"], kind="scheduled_sina_actions", status="parsed_provider_tables",
+                unparsed_records=0, native_action_rows=source.get("counts", {}).get("actions", 0),
+                nonimplemented_rows=source.get("counts", {}).get("nonimplemented", 0),
+                source_coverage_id=row["record_sha256"], corporate_coverage=declaration,
+                coverage_observed_at=row["observed_at"], absence_proved=False)
+
+
+def _cmes_bounds(release):
+    cached = getattr(release, "_corporate_cmes_bounds", None)
+    if cached is not None:
+        return cached
     with release.metadata() as db:
-        cal = [r[0] for r in db.execute("SELECT date FROM calendar ORDER BY date")]
-    cov_start = min(cal[0], start) if cal else start
-    cov_end = max(cal[-1], end) if cal else end
+        if db.execute("SELECT 1 FROM sqlite_master WHERE name='release_daily_summary'").fetchone():
+            cov_start, cov_end = db.execute(
+                "SELECT MIN(first), MAX(last) FROM release_daily_summary WHERE source='cmes'"
+            ).fetchone()
+        else:
+            cov_start, cov_end = None, None
+        updates = release.manifest.get("free_daily_updates") or {}
+        if updates:
+            # Incremental publication rebuilds summary rows as release-selected.
+            # Never extend CMES corporate coverage over the free-source tail.
+            inferred_start, inferred_end = db.execute(
+                "SELECT MIN(date), MAX(date) FROM calendar WHERE date < ?", (min(updates),)
+            ).fetchone()
+            if cov_start is None or cov_end is None:
+                cov_start, cov_end = inferred_start, inferred_end
+        elif cov_start is None or cov_end is None:
+            cov_start, cov_end = db.execute("SELECT MIN(date), MAX(date) FROM calendar").fetchone()
+    release._corporate_cmes_bounds = cov_start, cov_end
+    return cov_start, cov_end
+
+
+def _cmes_window_coverage(release, securities, start, end, cmes_counts):
+    cov_start, cov_end = _cmes_bounds(release)
+    if cov_start is None or cov_end is None or not cov_start <= start <= end <= cov_end:
+        return []
     items = []
     for sid in securities:
         counts = cmes_counts.get(sid, {"actions": 0, "nonimplemented": 0})

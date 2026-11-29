@@ -84,7 +84,8 @@ def _capture(root, capture, kind, group, load, *, shared_receipts=()):
         return _write(root, event), event
 
 
-def collect(staging, *, benchmarks=None, industry_levels=(1,), industry_groups=None, capture=None):
+def collect(staging, *, benchmarks=None, industry_levels=(1,), industry_groups=None,
+            skip_industry=(), capture=None):
     """Retain successes and known failures. No call can publish formal data directly.
 
     industry_groups optionally fixes the expected universe so directory failures
@@ -119,7 +120,7 @@ def collect(staging, *, benchmarks=None, industry_levels=(1,), industry_groups=N
             for level in levels:
                 rows, _ = parse(body, LEVEL_NAMES[level])
                 directory.update({r["行业代码"]: (level, r) for r in rows})
-        except (ValueError, KeyError, OSError, RuntimeError) as exc:
+        except (DataError, ValueError, KeyError, OSError, RuntimeError) as exc:
             discovery_errors["sw_directory"] = str(exc) or type(exc).__name__
     shared = capture.receipts[before:]
     selected = groups if groups is not None else {group: level for group, (level, _) in directory.items()}
@@ -131,6 +132,9 @@ def collect(staging, *, benchmarks=None, industry_levels=(1,), industry_groups=N
     if groups is None and levels and not discovery_errors:
         atomic_write(discovered, canonical({"levels": levels, "groups": selected}))
     for group, level in sorted(selected.items()):
+        if group in skip_industry:
+            continue
+
         def load():
             if discovery_errors:
                 raise ValueError(discovery_errors["sw_directory"])

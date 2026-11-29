@@ -184,7 +184,8 @@ def render_launch_agents(
         for key, label, hour, minute, command, only_weekdays in (
             (
                 "reference_membership", "membership-snapshots", 18, 0,
-                ["membership", "run", "--staging", str(updater_root / "membership"), "--due"], True,
+                ["membership", "run", "--staging", str(updater_root / "membership"), "--due",
+                 "--calendar-db", str(updater_root / "control.sqlite3")], True,
             ),
             (
                 "scheduled_facts", "reference-facts", 22, 0,

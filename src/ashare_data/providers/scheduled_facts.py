@@ -111,10 +111,20 @@ def sina_observations(root, day):
                 item = v["observation"]
                 dates = item["fields"]
                 # Never convert plans/unclassified rows into economic entitlements.
-                if item["type"] != "distribution" or item["source_status"] != "实施" or not dates.get("ex_date"):
+                if item["type"] == "distribution":
+                    if item["source_status"] != "实施" or not dates.get("ex_date"):
+                        gaps.append(dict(task=task["id"], state="unresolved_action_identity"))
+                        continue
+                    effective = dates["ex_date"]
+                elif item["type"] == "rights_issue":
+                    effective = dates.get("ex_date") or dates.get("subscription_start") or dates.get("record_date")
+                    if not effective:
+                        gaps.append(dict(task=task["id"], state="unresolved_action_identity"))
+                        continue
+                else:
                     continue
-                key = "|".join([item["type"], dates["ex_date"], dates.get("record_date") or "unknown"])
-                records.append(row("distribution", security, key, dates["ex_date"],
+                key = "|".join([item["type"], effective, dates.get("record_date") or "unknown"])
+                records.append(row("distribution", security, key, effective,
                                    observed, "sina_actions", sha, item))
         state = receipt["state"]
         if state == "empty_unknown" and task["kind"] == "sina_actions" and not parsed:
@@ -124,10 +134,19 @@ def sina_observations(root, day):
                             and tables[name].get("explicit_empty_marker") is True
                             for name in ("sharebonus_1", "sharebonus_2"))):
                 state = "provider_reported_empty"
+        if state == "empty_unknown" and task["kind"] in e.STATEMENTS and coverage == receipt["coverage"]:
+            # Retain absence as a provider observation, not proof that no report exists.
+            if coverage.get("pagination_complete") is True and (
+                coverage.get("source_report_count") == 0 or coverage.get("target_report_count") == 0
+            ):
+                state = "provider_report_not_supplied"
         records.append(row("coverage", security, task["kind"], day, observed, "sina", sha,
-                           dict(state=state, source_scope=receipt["coverage"])))
+                           dict(state=state, source_scope=receipt["coverage"],
+                                window_start=manifest["target_start"], window_end=manifest["target_end"],
+                                action_identity_complete=not any(g["task"] == task["id"] and
+                                    g["state"] == "unresolved_action_identity" for g in gaps))))
         if state not in {"complete", "provider_reported_empty"}:
-            gaps.append(dict(task=task["id"], state=receipt["state"]))
+            gaps.append(dict(task=task["id"], state=state))
     return records, gaps
 
 
@@ -206,7 +225,7 @@ def load_bao_for_day(updater, day):
         return {}
     captures = {}
     for method, descriptor in json.loads(index.read_bytes()).items():
-        if method not in BAO_FAMILIES:
+        if method not in (*BAO_FAMILIES, "query_all_stock"):
             continue
         path = Path(descriptor["capture_path"]).resolve()
         if not path.is_relative_to(directory):
@@ -362,20 +381,27 @@ def collect_share_credits(records, http):
         sid = item["security"]
         try:
             if not fields.get("announcement_date"):
-                raise ValueError("Implementation announcement date unavailable")
+                gaps.append(dict(task="sina_action_detail", security=sid, state="share_credit_unreported",
+                                 ex_date=item["effective_date"], reason="Implementation announcement date unavailable"))
+                continue
             query = urlencode(dict(stockid=sid[:6], type=1, end_date=fields["announcement_date"]))
             raw, receipts = http.get("https://vip.stock.finance.sina.com.cn/corp/view/vISSUE_ShareBonusDetail.php?"
                                      + query, "https://finance.sina.com.cn/")
             [detail] = parse_sina_action_detail(raw, sid)["actions"]
             data = detail["fields"]
-            if (data["ex_date"] != fields["ex_date"] or data["record_date"] != fields.get("record_date")
-                    or not data["share_credit_date"]):
-                raise ValueError("No matching explicit stock credit date")
+            if data["ex_date"] != fields["ex_date"] or data["record_date"] != fields.get("record_date"):
+                raise ValueError("Action detail belongs to a different event")
+            if not data["share_credit_date"] or not data["new_shares_tradable_date"]:
+                gaps.append(dict(task="sina_action_detail", security=sid, state="share_settlement_date_unreported",
+                                 ex_date=item["effective_date"]))
             receipt = receipts[-1]
             details.append(row("distribution", sid, item["key"], data["ex_date"], receipt["received_at"],
                                "sina_action_detail", receipt["sha256"], detail))
-        except (SourceUnavailable, OSError, ValueError, KeyError, ArithmeticError) as exc:
-            gaps.append(dict(task="sina_action_detail", security=sid, state="share_credit_unavailable",
+        except (SourceUnavailable, OSError) as exc:
+            gaps.append(dict(task="sina_action_detail", security=sid, state="share_credit_fetch_failed",
+                             ex_date=item["effective_date"], reason=str(exc)))
+        except (ValueError, KeyError, ArithmeticError) as exc:
+            gaps.append(dict(task="sina_action_detail", security=sid, state="share_credit_parse_failed",
                              ex_date=item["effective_date"], reason=str(exc)))
     return details, gaps
 

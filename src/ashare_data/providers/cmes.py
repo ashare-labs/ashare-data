@@ -393,7 +393,7 @@ def _series(document):
     return result
 
 
-def import_cmes_factors(store, *, hfq_path, qfq_path, members, through):
+def import_cmes_factors(store, *, hfq_path, qfq_path, members, through, source_coverage=None):
     """Seal selected CSV originals in an existing Store; never select a default dataset.
 
     ``members`` is supplied by the security-mapping owner, not derived from code prefixes.
@@ -410,6 +410,18 @@ def import_cmes_factors(store, *, hfq_path, qfq_path, members, through):
             for kind, path in (("hfq", hfq_path), ("qfq", qfq_path))
         },
     }
+    if source_coverage is not None:
+        require(
+            isinstance(source_coverage, dict)
+            and source_coverage.get("through") == through
+            and isinstance(source_coverage.get("source_reference"), str)
+            and bool(source_coverage["source_reference"].strip())
+            and source_coverage.get("archive_sha256") == {
+                kind: entry["archive_sha256"] for kind, entry in document["sources"].items()
+            },
+            "CMES_FACTOR_SCOPE", "Coverage evidence must bind the explicit cutoff and exact source archives",
+        )
+        document["source_coverage"] = deepcopy(source_coverage)
     _series(document)
     raw = canonical(document)
     require(len(raw) <= MAX_BYTES, "CMES_FACTOR_INPUT", "Selected factor snapshot exceeds 64 MiB")
@@ -467,6 +479,7 @@ class CMESFactorView:
                     }
                     for kind, source in self._document["sources"].items()
                 },
+                "source_coverage": self._document.get("source_coverage"),
                 "historical_pit": False,
                 "network_used": False,
                 "limitations": LIMITATIONS,

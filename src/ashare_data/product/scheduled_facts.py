@@ -135,5 +135,28 @@ class ScheduledFacts:
                 f"No observed {basis} factor for {security} on {day}")
         return dict(v, coefficients={k: Decimal(x) for k, x in v["body"]["coefficients"].items()})
 
+    def action_coverage(self, securities, end, *, as_of):
+        return self._query("coverage", securities, as_of, start=end, key="sina_actions",
+                           source="sina", latest_by_security=True)
+
     def coverage(self, security, days, *, as_of):
         return self._query("coverage", security, as_of, date=days)
+
+    def factor_bridge_observations(self, securities, start, end, *, as_of):
+        """Read revision-aware Bao observations; the bridge, not the facts API, proves equivalence."""
+        from ashare_data.providers.factor_bridge import KEY
+
+        def group(values):
+            grouped = {}
+            for item in values:
+                grouped.setdefault((item["security"], item["effective_date"]), []).append(item)
+            return {k: self._latest(items) for k, items in grouped.items()}
+
+        events = group(self._query("factor", securities, as_of, key="bao_native", start=start,
+                                   end=end, source="baostock"))
+        by_security = {}
+        for (security, day), value in events.items():
+            by_security.setdefault(security, {})[day] = value
+        coverage = group(self._query("coverage", securities, as_of, key=KEY, start=start,
+                                     end=end, source="baostock"))
+        return by_security, coverage

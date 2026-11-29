@@ -52,7 +52,7 @@ class NativeMacro:
             c.close()
             raise
 
-    def records(self, row, start, end, *, received_by=None, history=False, limit=MAX_ROWS):
+    def records(self, row, start, end, *, received_by=None, history=False, limit=MAX_ROWS, _admitted=None):
         require(
             row in self.definitions and 1 <= limit <= MAX_ROWS,
             "MACRO_QUERY",
@@ -72,6 +72,11 @@ class NativeMacro:
             )
             cutoff = " AND observed_at<=?"
             parameters.append(moment)
+        if _admitted is not None:
+            if not _admitted:
+                return []
+            cutoff += " AND bundle_id IN (" + ",".join("?" for _ in _admitted) + ")"
+            parameters.extend(_admitted)
         latest = (
             ""
             if history
@@ -103,6 +108,13 @@ class NativeMacro:
             )
             output.append(record)
         return output
+
+    def strategy_records(self, row, start, end, *, received_by, limit=MAX_ROWS):
+        """Read only observations with formal Mini post-publication admission."""
+        from ashare_data.storage.native_macro_release import admitted_bundle_ids
+
+        return self.records(row, start, end, received_by=received_by, limit=limit,
+                            _admitted=admitted_bundle_ids(self.release, received_by))
 
     def snapshot(self, rows):
         output = {}

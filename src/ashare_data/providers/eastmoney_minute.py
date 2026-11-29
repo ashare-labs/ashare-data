@@ -34,7 +34,7 @@ def fetch(http, security):
 
 
 def assess(body, security, day):
-    """Use complete, valid native OHLC days only; history may have zero opens."""
+    """Keep only valid regular native OHLC; historic zero opens are rejected, not inferred."""
     payload = json.loads(body)
     if not isinstance(payload, dict) or payload.get("rc") != 0:
         raise ValueError("Eastmoney minute response failed")

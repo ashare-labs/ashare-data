@@ -10,6 +10,7 @@ import json
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
+from ashare_data.core.model import DataError
 from ashare_data.financials import expansion as e
 from ashare_data.providers.daily_sources import IncrementHTTP, SourceUnavailable
 from ashare_data.providers.free_updates.free_update_budget import financial_fetcher
@@ -21,6 +22,13 @@ from ashare_data.storage.market_release import MarketRelease
 from ashare_data.storage.scheduled_facts import exact_day, publish
 
 SHANGHAI = ZoneInfo("Asia/Shanghai")
+
+
+PROVIDER_LIMITATIONS = frozenset({
+    "provider_report_not_supplied", "cash_payment_date_unavailable", "share_credit_unreported",
+    "share_settlement_date_unreported",
+})
+DEFERRED = frozenset({"pending", "waiting_for_market", "publish_deferred"})
 
 
 def _open_day(updater, day):
@@ -49,8 +57,16 @@ def run(release_root, updater_root, stage, day, *, shards=30, securities=(), int
     batch.mkdir(parents=True, exist_ok=True)
     with (stage / "scheduled-facts.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        return _run(release_root, updater_root, stage, batch, day, shards, securities,
-                    interval, lookback_days, notice_window, fetcher, disclosure_http, max_jobs, dividend_collector)
+        try:
+            return _run(release_root, updater_root, stage, batch, day, shards, securities,
+                        interval, lookback_days, notice_window, fetcher, disclosure_http, max_jobs, dividend_collector)
+        except (DataError, OSError, KeyError, RuntimeError, TypeError, ValueError) as exc:
+            result = dict(date=day, actual_run_at=datetime.now(SHANGHAI).isoformat(),
+                          publication_state="failed", disclosure_discovery={"state": "not_finished"},
+                          pending={"run_failed": 1}, error_count=1, provider_limitations={},
+                          offerings={}, gaps=[dict(task="run", state="run_failed", reason=str(exc))], published=None)
+            e.atomic(batch / "result.json", e.encoded(result))
+            return result
 
 
 def _run(release_root, updater_root, stage, batch, day, shards, securities,
@@ -59,7 +75,7 @@ def _run(release_root, updater_root, stage, batch, day, shards, securities,
     if not (release_root / "CURRENT.json").is_file():
         result = dict(date=day, actual_run_at=stamp, publication_state="waiting_for_market",
                       disclosure_discovery={"state": "not_visited"}, pending={"waiting_for_market": 1},
-                      offerings={}, gaps=[], published=None)
+                      error_count=0, provider_limitations={}, offerings={}, gaps=[], published=None)
         e.atomic(batch / "result.json", e.encoded(result))
         return result
     release = MarketRelease(release_root)
@@ -113,7 +129,11 @@ def _run(release_root, updater_root, stage, batch, day, shards, securities,
         records, gaps = sina_observations(capture, day)
     else:
         records = []
-    bao, pending = bao_rows(day, load_bao_for_day(updater_root, day), release.identifiers)
+    from ashare_data.providers.factor_bridge import bao_factor_coverage
+    bao_batches = load_bao_for_day(updater_root, day)
+    bao, pending = bao_rows(day, bao_batches, release.identifiers)
+    if expected is True:
+        bao.extend(bao_factor_coverage(day, bao_batches, release.identifiers))
     if expected is not False:
         gaps.extend(pending)
     dividend_symbols = {x["security"] for x in bao if x["kind"] == "factor"}
@@ -143,13 +163,17 @@ def _run(release_root, updater_root, stage, batch, day, shards, securities,
     records.extend(bao)
     records.extend(distributions)
     records.extend(notices)
+    counts = Counter(x["state"] for x in gaps)
     result = {
         "date": day,
         "actual_run_at": stamp,
         "known_trade_day": expected,
         "disclosure_discovery": discovery,
         "sina_issuers_requested": len(scope),
-        "pending": dict(Counter(x["state"] for x in gaps)),
+        "pending": {k: n for k, n in counts.items() if k not in PROVIDER_LIMITATIONS},
+        "provider_limitations": {k: n for k, n in counts.items() if k in PROVIDER_LIMITATIONS},
+        "error_count": sum(n for k, n in counts.items() if k not in PROVIDER_LIMITATIONS | DEFERRED)
+            + int(discovery["state"] == "error"),
         "gaps": gaps,
         "offerings": dict(Counter(x["kind"] for x in records)),
         "published": None,
@@ -163,6 +187,11 @@ def _run(release_root, updater_root, stage, batch, day, shards, securities,
         result["publication_state"] = "deferred"
         result["pending"]["publish_deferred"] = 1
         result["gaps"].append(dict(task="publish", state="deferred", reason=str(exc)))
+    except (OSError, RuntimeError, ValueError, DataError) as exc:
+        result["publication_state"] = "failed"
+        result["pending"]["publish_failed"] = 1
+        result["error_count"] += 1
+        result["gaps"].append(dict(task="publish", state="publish_failed", reason=str(exc)))
     e.atomic(batch / "result.json", e.encoded(result))
     return result
 
@@ -184,7 +213,7 @@ def due_days(stage, now, window=3):
         except FileNotFoundError:
             yield day
             continue
-        if result.get("publication_state") in {"deferred", "waiting_for_market"} or (
+        if result.get("publication_state") in {"deferred", "waiting_for_market", "failed"} or (
             result.get("disclosure_discovery", {}).get("state") == "error" and offset == 0
         ):
             yield day

@@ -1,36 +1,9 @@
 """Slice the frozen reference graph for an Air development MarketRelease."""
 from collections import defaultdict
-from contextlib import closing, contextmanager
-import sqlite3
-
-from ashare_data.core.model import require
+from contextlib import closing
 from ashare_data.financials.tables import ENDPOINTS, TABLES, VERSION
 from ashare_data.storage.financial_release import table_set_hash
 from ashare_data.storage.market_release import connection
-
-
-@contextmanager
-def metadata_source(release):
-    """Project Mini's known additive overlay without copying its base database or changing a pooled connection."""
-    delta = release.manifest.get("daily_metadata_delta")
-    if not delta:
-        with release.metadata() as db:
-            yield db
-        return
-    require(delta.get("schema") == "ad.daily-metadata-delta.v1", "SAMPLE_DELTA_PARENT",
-            "Unknown metadata delta format")
-    with closing(sqlite3.connect(release.verify(release.manifest["metadata"]).as_uri() +
-                                 "?mode=ro&immutable=1", uri=True)) as db:
-        db.execute("ATTACH DATABASE ? AS additions",
-                   (release.verify(delta["object"]).as_uri() + "?mode=ro&immutable=1",))
-        # release_daily_summary (the only replace-by-key overlay) is rebuilt from the exported price rows.
-        for name in ("source_assets", "source_aliases", "data_batches", "batch_inputs"):
-            require(list(db.execute(f"SELECT name FROM pragma_table_info('{name}','main')")) ==
-                    list(db.execute(f"SELECT name FROM pragma_table_info('{name}','additions')")),
-                    "SAMPLE_DELTA_PARENT", f"Incompatible overlay table: {name}")
-            db.execute(f"CREATE TEMP VIEW {name} AS SELECT * FROM main.{name} UNION ALL "
-                       f"SELECT * FROM additions.{name}")
-        yield db
 
 
 CMES = {"reference.cmes_company", "reference.cmes_daily_metrics", "source.cmes_financial_reports",

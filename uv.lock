@@ -69,7 +69,7 @@ wheels = [
 
 [[package]]
 name = "ashare-data"
-version = "0.10.0.dev103"
+version = "0.10.0.dev104"
 source = { editable = "." }
 dependencies = [
     { name = "duckdb" },

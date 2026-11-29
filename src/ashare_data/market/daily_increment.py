@@ -824,6 +824,10 @@ def collect_minutes(store, day, http, stopped, *, maximum=None, also_days=()):
     def exhausted():
         return primary_blocked.is_set() and (not enable_fallback or secondary_blocked.is_set())
 
+    def has_regular_minutes(coverage):
+        expected = coverage.get("expected_regular_labels", 240)
+        return expected > coverage.get("missing_regular_labels", expected - coverage.get("observed_count", 0))
+
     def fetch(key, jobs):
         security, status_day = key
         targets = [j["day"] for j in jobs]
@@ -871,7 +875,15 @@ def collect_minutes(store, day, http, stopped, *, maximum=None, also_days=()):
                     for d in needed:
                         rows, cov = fallback.assess(body, security, d)
                         details.setdefault(d, {})[fallback.SOURCE] = cov["state"]
-                        if cov["state"] == "complete":
+                        primary = attempts[d][1] if d in attempts else {}
+                        previous = prior.get((d, security), {})
+                        if cov["state"] == "complete" or (
+                            has_regular_minutes(cov)
+                            and not has_regular_minutes(primary)
+                            and (previous.get("source") != "sina" or not has_regular_minutes(previous))
+                        ):
+                            if 0 < cov["missing_regular_labels"] < 240:
+                                cov["state"] = "partial"
                             attempts[d] = rows, cov, receipt
                 except Exception as error:
                     if unavailable(error):
@@ -932,7 +944,9 @@ def collect_minutes(store, day, http, stopped, *, maximum=None, also_days=()):
                             coverage.update(source_asset_id=asset, normalization_changes=dict(changes))
                         failed_attempt = coverage["state"] == "source_unavailable"
                         if previous and coverage["state"] not in {"complete", "suspended", "window_expired"}:
-                            if previous.get("observed_count", 0) > coverage.get("observed_count", 0):
+                            if (previous.get("observed_count", 0) > coverage.get("observed_count", 0)
+                                    or (previous.get("source") == fallback.SOURCE and has_regular_minutes(previous)
+                                        and coverage.get("source") != fallback.SOURCE)):
                                 coverage = dict(previous)
                         if target_day in details:
                             coverage["source_attempts"] = details[target_day]

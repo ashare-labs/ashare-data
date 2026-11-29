@@ -2,6 +2,7 @@
 
 import argparse
 import json
+import sqlite3
 import sys
 from datetime import datetime
 from zoneinfo import ZoneInfo
@@ -9,7 +10,7 @@ from pathlib import Path
 
 from ashare_data.core.model import DataError
 from ashare_data.product.membership import ReleasedMembership
-from ashare_data.storage.market_release import atomic_write, canonical
+from ashare_data.storage.market_release import MarketRelease, atomic_write, canonical
 from ashare_data.storage.membership_release import publish
 
 
@@ -39,6 +40,7 @@ def main(argv=None):
     collection(run)
     formal(run)
     run.add_argument("--due", action="store_true", help="Capture when due and retry deferred publication")
+    run.add_argument("--calendar-db", type=Path, help="Daily updater control DB with verified sessions/closures")
     historical = subs.add_parser("backfill", help="Stage a reviewed dated archive without a network request")
     stage(historical)
     historical.add_argument("archive", type=Path)
@@ -58,6 +60,7 @@ def main(argv=None):
         else:
             read.add_argument("--date", required=True)
             read.add_argument("--as-of", required=True, help="Timestamp with offset; no future knowledge")
+            read.add_argument("--exact", action="store_true", help="Do not carry prior observations")
     args = parser.parse_args(argv)
 
     def flush(*, scheduled=False):
@@ -69,21 +72,13 @@ def main(argv=None):
         if args.command in {"collect", "run"}:
             due = getattr(args, "due", False)
             latest = args.staging / "scheduled-latest.json"
-            now = datetime.now(ZoneInfo("Asia/Shanghai"))
-            today = now.date().isoformat()
+            saved = {}
             if due:
                 try:
                     saved = json.loads(latest.read_bytes())
                 except FileNotFoundError:
-                    saved = {}
-                fresh = now.weekday() < 5 and now.hour >= 18 and saved.get("collection_day") != today
-                if not fresh:
-                    if saved.get("publication", {}).get("deferred"):
-                        saved["publication"] = flush(scheduled=True)
-                        atomic_write(latest, canonical(saved))
-                        print(json.dumps(saved, ensure_ascii=False))
-                    return 0
-            from ashare_data.providers.free_updates.membership_history import collect
+                    pass
+            from ashare_data.providers.free_updates.membership_history import BENCHMARKS, collect
 
             def config(values):
                 return None if values is None else {
@@ -93,15 +88,44 @@ def main(argv=None):
             industry = config(args.industry_group)
             levels = () if args.no_industry else (
                 args.industry_level or (sorted(set(industry.values())) if industry else [1, 2, 3]))
-            result = collect(args.staging, benchmarks=config(args.benchmark), industry_levels=levels,
-                             industry_groups=industry)
+            benchmarks = config(args.benchmark)
+            completed = set()
+            if due:
+                now = datetime.now(ZoneInfo("Asia/Shanghai"))
+                today = now.date().isoformat()
+                same_day = saved.get("collection_day") == today
+                if same_day:
+                    pending = set(saved.get("retry_benchmarks", ()))
+                    benchmarks = {k: v for k, v in (benchmarks if benchmarks is not None else BENCHMARKS).items()
+                                  if k in pending}
+                    completed = set(saved.get("completed_industry", ()))
+                has_work = (not same_day or benchmarks or saved.get("retry_industry", False))
+                if now.hour < 18 or not has_work or not _session_due(args.release_root, args.calendar_db, now):
+                    if saved.get("publication", {}).get("deferred"):
+                        saved["publication"] = flush(scheduled=True)
+                        atomic_write(latest, canonical(saved))
+                        print(json.dumps(saved, ensure_ascii=False))
+                    return 0
+                if same_day and not saved.get("retry_industry", False):
+                    levels, industry = (), None
+            result = collect(args.staging, benchmarks=benchmarks, industry_levels=levels,
+                             industry_groups=industry, skip_industry=completed)
+            failures = [r for r in result["captures"] if r["status"] != "received"]
+            if due:
+                completed.update(r["group"] for r in result["captures"]
+                                 if r["kind"] == "sw_industry" and r["status"] == "received")
+                compact = {"collection_day": today, "completed_industry": sorted(completed),
+                           "retry_benchmarks": sorted(r["group"] for r in failures if r["kind"] == "csi_index"),
+                           "retry_industry": bool(result["discovery_errors"]) or any(
+                               r["kind"] == "sw_industry" for r in failures),
+                           "publication": {"deferred": True, "reason": "pending"}}
+                atomic_write(latest, canonical(compact))
             if args.command == "run":
                 result["publication"] = flush(scheduled=True)
             if due:
-                compact = {"collection_day": today, "publication": result["publication"]}
+                compact["publication"] = result["publication"]
                 atomic_write(latest, canonical(compact))
-            failed = bool(result["discovery_errors"]) or any(
-                r["status"] != "received" for r in result["captures"])
+            failed = bool(result["discovery_errors"] or failures)
         elif args.command == "backfill":
             from ashare_data.providers.free_updates.membership_history import stage_historical
 
@@ -112,7 +136,7 @@ def main(argv=None):
             read = ReleasedMembership(args.release_root, args.release_id,
                                       manifest_sha256=args.manifest_sha256)
             if args.command == "read":
-                result = read.snapshot(args.kind, args.group, date=args.date, as_of=args.as_of)
+                result = read.snapshot(args.kind, args.group, date=args.date, as_of=args.as_of, exact=args.exact)
                 failed = result["status"] != "received"
             else:
                 result = read.coverage(args.kind, args.group, days=args.days)
@@ -121,6 +145,20 @@ def main(argv=None):
     except (DataError, ValueError, TypeError, KeyError, OSError) as exc:
         print(json.dumps({"error": str(exc)}, ensure_ascii=False), file=sys.stderr)
         return 1
+
+
+def _session_due(release_root, calendar_db, now):
+    from ashare_data.product.collection_status import calendar, collector_calendar
+
+    today = now.date().isoformat()
+    try:
+        formal = calendar(MarketRelease(release_root))
+        if today in formal:
+            return formal[today]
+    except (DataError, sqlite3.Error, OSError, ValueError):
+        # Missing storage must not block local staging.
+        pass
+    return collector_calendar(calendar_db, now).get(today, now.weekday() < 5)
 
 
 if __name__ == "__main__":

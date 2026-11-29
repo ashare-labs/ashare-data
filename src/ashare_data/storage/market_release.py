@@ -22,6 +22,7 @@ from uuid import uuid4
 import duckdb
 
 from ashare_data.core.model import require
+from ashare_data.storage import daily_metadata
 from ashare_data.storage.read_replicas import read_replica
 from ashare_data.storage.verified_objects import fingerprint
 
@@ -335,7 +336,8 @@ class ReleaseWriter:
             raise
 
     def publish(self, manifest, *, expected_parent, verify_unchanged=True,
-                expected_parent_sha256=None, native_macro_boundary=None):
+                expected_parent_sha256=None, native_macro_boundary=None, bound_parent=None,
+                block_trade_append=False):
         require(self.lock is not None, "MARKET_WRITER", "Acquire the writer lock")
         pointer = self.root / "CURRENT.json"
         old = json.loads(pointer.read_bytes()) if pointer.exists() else None
@@ -414,9 +416,20 @@ class ReleaseWriter:
                 "MARKET_INTEGRITY",
                 "Metadata object changed",
             )
+        if old and prior.get(daily_metadata.CONTRACT):
+            inherited_delta = manifest.get(daily_metadata.CONTRACT)
+            if metadata == prior["metadata"]:
+                require(inherited_delta == prior[daily_metadata.CONTRACT], "DAILY_METADATA_HISTORY",
+                        "An unchanged SQLite snapshot must retain its existing overlay")
+            else:
+                require(inherited_delta is None, "DAILY_METADATA_HISTORY",
+                        "Materializing new SQLite metadata must fold the active overlay")
+                pinned_parent = MarketRelease(self.root, parent, expected_manifest_sha256=old["sha256"])
+                daily_metadata.validate_fold(pinned_parent, self.root / metadata["path"])
         if prior_financial and (not old or metadata != prior.get("metadata")):
             prior_metadata = self.root / prior["metadata"]["path"]
-            require(sha_file(prior_metadata) == prior["metadata"]["sha256"],
+            require(prior_metadata.stat().st_size == prior["metadata"]["bytes"] and
+                    (not verify_unchanged or sha_file(prior_metadata) == prior["metadata"]["sha256"]),
                     "MARKET_INTEGRITY", "Previous financial metadata changed")
             uri = (self.root / metadata["path"]).as_uri() + "?mode=ro&immutable=1"
             with closing(sqlite3.connect(uri, uri=True)) as db:
@@ -437,6 +450,17 @@ class ReleaseWriter:
                                          + " EXCEPT SELECT " + columns + " FROM main." + table + ")").fetchone()[0]
                     require(missing == 0, "FIN_METADATA",
                             "Existing financial metadata or identifier mapping changed: " + table)
+        block_contract = "eastmoney_block_trades"
+        if block_trade_append:
+            require(old is not None and bound_parent is not None and not verify_unchanged
+                    and bound_parent.root == self.root and bound_parent.release_id == old["release_id"]
+                    and bound_parent.sha256 == expected_parent_sha256 == old["sha256"],
+                    "BLOCK_APPEND", "Block trade append needs the exact parent under the writer lock")
+            from ashare_data.storage.block_trades import validate_append
+            validate_append(self, bound_parent, manifest)
+        else:
+            require(manifest.get(block_contract) == (prior.get(block_contract) if old else None),
+                    "BLOCK_APPEND", "This writer must retain the production block trade history unchanged")
         if manifest.get("financial_reference_tables") or any(
             item.get("kind") == "financial_table" for item in manifest.get("evidence", [])
         ):
@@ -447,7 +471,9 @@ class ReleaseWriter:
                     == [x for x in manifest.get("evidence", []) if x.get("kind") == "financial_table"])
             if not inherited_financial:
                 from ashare_data.storage.financial_release import verify_manifest_contract
-                verify_manifest_contract(self.root, manifest)
+                verify_manifest_contract(self.root, manifest, inherited=(
+                    prior.get("evidence", []) if old and not verify_unchanged else ()
+                ))
         from ashare_data.storage.unit_publication import (
             CONTRACT as unit_contract, verify_contract as verify_units, preserves_prior, layers,
         )
@@ -635,7 +661,9 @@ class MarketRelease:
         item = self.manifest["metadata"] if metadata is None else metadata
         path = self.verify(item)
         st = path.stat()
-        pool_key = (path, st.st_size, st.st_mtime_ns, st.st_ino)
+        delta = daily_metadata.overlay_path(self) if metadata is None else None
+        delta_fingerprint = (delta, tuple(fingerprint(delta))) if delta else None
+        pool_key = (path, st.st_size, st.st_mtime_ns, st.st_ino, delta_fingerprint)
         with _pool_lock:
             pool = _metadata_db_pool.get(pool_key)
             while pool:
@@ -651,7 +679,13 @@ class MarketRelease:
             path.as_uri() + "?mode=ro&immutable=1", uri=True, check_same_thread=False
         )
         db.row_factory = sqlite3.Row
-        db.execute("PRAGMA cache_size=-65536")
+        try:
+            db.execute("PRAGMA cache_size=-65536")
+            if delta is not None:
+                daily_metadata.install(db, delta)
+        except Exception:
+            db.close()
+            raise
         return pool_key, db
 
     def close_metadata_db(self, pool_key, db):
@@ -939,6 +973,11 @@ class MarketRelease:
     def scheduled_facts(self):
         from ashare_data.product.scheduled_facts import ScheduledFacts
         return ScheduledFacts(self)
+
+    def block_trades(self, security, start, end, cutoff, limit):
+        from ashare_data.storage.block_trades import strategy_records
+
+        return strategy_records(self, security, start, end, cutoff, limit)
 
     def native_macro(self):
         """Explicit native macro source reader pinned to this exact release."""

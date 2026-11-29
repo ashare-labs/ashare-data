@@ -4,6 +4,7 @@ from datetime import datetime
 import gzip
 import hashlib
 import json
+import sqlite3
 
 import pytest
 
@@ -77,7 +78,7 @@ def _patch_sources(monkeypatch):
     return "".join(directory).encode()
 
 
-def test_daily_release_retains_success_and_failure_without_carry_forward(tmp_path, monkeypatch, capsys):
+def test_daily_release_retains_exact_gaps_and_marks_bounded_carry(tmp_path, monkeypatch, capsys):
     directory = _patch_sources(monkeypatch)
     root, stage = tmp_path / "formal", tmp_path / "staging"
     original = _setup_release(root)
@@ -114,11 +115,21 @@ def test_daily_release_retains_success_and_failure_without_carry_forward(tmp_pat
     days = ["2026-10-26", "2026-10-27", "2026-10-28"]
     reader = ReleasedMembership(root)
     for kind, name in (("csi_index", "000012"), ("sw_industry", "801011.SI")):
-        assert reader.coverage(kind, name, days=days) == [
-            {"date": days[0], "status": "received", "members": 1},
-            {"date": days[1], "status": "failed", "members": 0},
-            {"date": days[2], "status": "missing", "members": 0},
+        rows = reader.coverage(kind, name, days=days)
+        assert [(r["status"], r["stale"], r["age_days"], r["members"], r["usable_members"]) for r in rows] == [
+            ("received", False, 0, 1, 1),
+            ("failed", True, 1, 0, 1),
+            ("missing", True, 2, 0, 1),
         ]
+        assert rows[1]["snapshot_date"] == rows[2]["snapshot_date"] == days[0]
+        cutoff = "2026-11-03T15:00:00+08:00"
+        assert reader.snapshot(kind, name, date="2026-11-02", as_of=cutoff)["age_days"] == 7
+        expired = reader.snapshot(kind, name, date="2026-11-03", as_of=cutoff)
+        assert expired["status"] == "missing" and expired["carry_blocked"] == "expired"
+    strict = ["membership", "read", "--release-root", str(root), "csi_index", "000012",
+              "--date", days[2], "--as-of", days[2] + "T18:00:00+08:00", "--exact"]
+    assert main(strict) == 1
+    assert json.loads(capsys.readouterr().out)["status"] == "missing"
     assert fixed.coverage("csi_index", "000012", days=days)[1]["status"] == "missing"
     last = MarketRelease(root)
     with ReleaseWriter(root) as writer, pytest.raises(DataError, match="Preserve all prior"):
@@ -169,6 +180,90 @@ def test_reviewed_history_enforces_visibility_interval_and_artifact(tmp_path):
     archive.write_text(json.dumps(value))
     with pytest.raises(ValueError, match="current-only source"):
         history.stage_historical(stage, archive)
+
+
+def test_carry_stops_at_visible_reviewed_boundary_and_never_backfills(tmp_path, monkeypatch):
+    _patch_sources(monkeypatch)
+    root, stage = tmp_path / "formal", tmp_path / "stage"
+    _setup_release(root)
+    endpoint = "https://oss-ch.csindex.com.cn/000012"
+    for n, stock in [(26, b"000001"), (30, b"000003")]:
+        Clock.current = datetime(2026, 10, n, 18, tzinfo=TZ)
+        (event,) = history.collect(stage, benchmarks={"000012": 1}, industry_levels=(),
+                                   capture=Capture(stage / "raw", {endpoint: stock}))["captures"]
+        publish(root, [event["path"]])
+    archive = tmp_path / "archive.json"
+    archive.write_text(json.dumps({
+        "schema": "ad.reviewed_historical_membership.v1", "kind": "csi_index", "group": "000012",
+        "effective_from": "2026-10-27", "effective_through": "2026-10-27",
+        "published_at": "2026-10-28T17:00:00+08:00", "expected_count": 1,
+        "members": [{"security": "000002.XSHE", "name": "separate evidence"}],
+        "evidence": {"authority": "reviewed fixture", "document_id": "A", "archive_url": "https://example.com/a"},
+    }))
+    publish(root, [history.stage_historical(stage, archive)])
+    reader = ReleasedMembership(root)
+
+    def lookup(n, as_of):
+        return reader.snapshot("csi_index", "000012", date=f"2026-10-{n}", as_of=as_of)
+
+    assert lookup(25, "2026-10-26T22:00:00+08:00")["status"] == "missing"
+    before = lookup(28, "2026-10-28T16:59:00+08:00")
+    assert before["stale"] and before["members"][0]["security"] == "000001.XSHE"
+    reviewed = lookup(27, "2026-10-28T17:00:00+08:00")
+    assert not reviewed["stale"] and reviewed["members"][0]["security"] == "000002.XSHE"
+    gap = lookup(28, "2026-10-30T22:00:00+08:00")
+    assert gap["status"] == "missing" and gap["carry_blocked"] == "reviewed_boundary"
+    after = lookup(31, "2026-10-31T12:00:00+08:00")
+    assert after["stale"] and after["members"][0]["security"] == "000003.XSHE"
+
+
+def test_scheduled_retry_only_failed_groups_and_respects_verified_calendar(tmp_path, monkeypatch, capsys):
+    import ashare_data.cli.membership as entry
+
+    directory = _patch_sources(monkeypatch)
+    monkeypatch.setattr(entry, "datetime", Clock)
+    root, stage, db = tmp_path / "formal", tmp_path / "stage", tmp_path / "control.sqlite3"
+    _setup_release(root)
+    with sqlite3.connect(db) as control:
+        control.execute("CREATE TABLE calendar(day TEXT PRIMARY KEY, is_open INTEGER)")
+        control.executemany("INSERT INTO calendar VALUES (?, ?)", [("2026-10-26", 0), ("2026-10-27", 1)])
+    csi = "https://oss-ch.csindex.com.cn/000012"
+    sw1, sw2 = "https://legulegu.com/801011.SI", "https://legulegu.com/801012.SI"
+    values = {csi: b"000001", sw1: b"000001.SZ", sw2: b"830799.BJ",
+              history.URL: directory}
+    calls = []
+    native_collect = history.collect
+
+    class Probe(Capture):
+        def get(self, url):
+            calls.append(url)
+            return super().get(url)
+
+    monkeypatch.setattr(history, "collect", lambda *a, **kw: native_collect(
+        *a, **kw, capture=Probe(stage / "raw", values)))
+    args = ["membership", "run", "--due", "--staging", str(stage),
+            "--release-root", str(root), "--calendar-db", str(db), "--benchmark", "000012=1",
+            "--industry-level", "1", "--industry-level", "2"]
+    Clock.current = datetime(2026, 10, 26, 18, tzinfo=TZ)
+    assert main(args) == 0 and not calls
+    Clock.current = datetime(2026, 10, 27, 18, tzinfo=TZ)
+    values[history.URL] = ValueError("directory temporarily unavailable")
+    assert main(args) == 1 and calls == [csi, history.URL]
+    assert json.loads(capsys.readouterr().out)["captures"][0]["status"] == "received"
+    calls.clear()
+    Clock.current = datetime(2026, 10, 27, 18, 15, tzinfo=TZ)
+    values[history.URL] = directory
+    values[sw2] = ValueError("group temporarily unavailable")
+    assert main(args) == 1 and calls == [history.URL, sw1, sw2]
+    calls.clear()
+    Clock.current = datetime(2026, 10, 27, 18, 30, tzinfo=TZ)
+    values[sw2] = b"830799.BJ"
+    assert main(args) == 0 and calls == [history.URL, sw2]
+    calls.clear()
+    assert main(args) == 0 and not calls
+    recovered = ReleasedMembership(root).snapshot(
+        "sw_industry", "801012.SI", date="2026-10-27", as_of="2026-10-27T18:31:00+08:00")
+    assert not recovered["stale"] and recovered["members"][0]["security"] == "BJ.830799"
 
 
 def test_bse_membership_is_price_identity_and_good_capture_survives_same_day_retry(tmp_path, monkeypatch):

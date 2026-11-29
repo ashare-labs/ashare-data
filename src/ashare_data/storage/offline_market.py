@@ -10,6 +10,7 @@ from tempfile import TemporaryDirectory
 
 from ashare_data.core.model import require
 from ashare_data.providers import cmes
+from ashare_data.providers.eastmoney_minute import SERIES as EASTMONEY_SERIES
 from ashare_data.providers.daily_sources import session_labels
 from ashare_data.storage.daily_increment import IncrementStore, initialize
 from ashare_data.storage.increment_release import _norm_bar_key, publish_increment
@@ -188,13 +189,15 @@ def _preview_groups(store, release, counts, start, end, reader):
                     incoming.setdefault(_norm_bar_key(frequency, row["label_at"]), []).append(dict(row))
                 if frequency == "1m" and alternate:
                     regular = {_norm_bar_key("1m", t + "+08:00") for t in session_labels(day)}
+                    old_series = {r["series_id"] for group in old.values() for r in group}
                     # Replace regular bars as a single source/day. Never splice CMES into Sina,
                     # replace a complete day, or throw away the sole usable bar for a label.
                     if (regular - old.keys() and set(incoming) == regular
                             and all(len(r) == 1 for r in incoming.values())
-                            and {r["series_id"] for group in old.values() for r in group} == {6}):
-                        counts["replaced_partial_sina_days"] += 1
-                        counts["superseded_sina_rows"] += len(old)
+                            and old_series in ({6}, {EASTMONEY_SERIES})):
+                        source = "sina" if old_series == {6} else "eastmoney"
+                        counts[f"replaced_partial_{source}_days"] += 1
+                        counts[f"superseded_{source}_rows"] += len(old)
                         alternate = False
                         existing = {}
                     else:
@@ -285,14 +288,11 @@ def offline_dropbox(release_root, inbox, *, start=None, end=None, securities=Non
                        ignored_paths=ignored, packages=packages, counts=dict(counts), coverage=coverage,
                        gaps=gaps, input_first_date=min(dates, default=None),
                        input_last_date=max(dates, default=None), preview_only=confirmed_import is None,
-                       publication_blocked=("layered_metadata_parent"
-                                            if release.manifest.get("daily_metadata_delta") else None))
+                       publication_blocked=None)
         if confirmed_import is None:
             return preview
         if not days:
             return dict(preview, unchanged=True, added_rows=0)
-        require(not release.manifest.get("daily_metadata_delta"), "OFFLINE_DELTA_PARENT",
-                "This parent uses layered market metadata; use a layer-aware publisher")
         published = publish_increment(
             workspace, days=days, release_root=release.root, expected_parent_sha256=expected_parent,
             offline_import=import_id, free_reserve_bytes=free_reserve_bytes,

@@ -1,8 +1,11 @@
 import json
 from contextlib import closing
 
+import pytest
+
 from ashare_data.market import daily_increment as collector
 from ashare_data.market.increment import normalize_values
+from ashare_data.product.market_release import minute_prices
 from ashare_data.providers import eastmoney_minute as backup
 from ashare_data.providers.daily_sources import SourceBlocked, session_labels
 from ashare_data.storage.daily_increment import IncrementStore, initialize
@@ -103,3 +106,71 @@ def test_offline_complete_equity_day_replaces_only_partial_sina_and_records_spec
     assert latest.manifest["offline_bar_imports"][preview["import_id"]]["repaired_gaps"] == [{
         "day": DAY, "kind": "minute", "security": SECURITY, "previous_state": "partial",
         "collection_digest": partial.manifest["free_daily_updates"][DAY]}]
+
+
+@pytest.mark.parametrize(("initial_sina", "repair"), [(True, None), (False, "sina"), (False, "cmes")])
+def test_eastmoney_valid_fragment_is_standalone_and_complete_repairs_do_not_stitch(
+        tmp_path, monkeypatch, initial_sina, repair):
+    baseline(tmp_path)
+    market = tmp_path / "base"
+    root = initialize(tmp_path / "increment", dict(config(), base_release={"root": str(market), "mode": "current"}))
+    grid = sorted(session_labels(DAY))
+    # Different valid labels on the two feeds make an accidental splice visible.
+    eastmoney_rows = trends(DAY)[2:5]
+    eastmoney_rows[1] = eastmoney_rows[1].replace(",10,10,11,9,", ",0,10,11,9,")
+    monkeypatch.setattr(backup, "fetch", lambda http, *args: http.receipt(response(eastmoney_rows), backup.SOURCE))
+    primary_rows = [native(grid[0])] if initial_sina else []
+    monkeypatch.setattr(collector, "fetch_minute", lambda http, *args: http.receipt(
+        json.dumps(primary_rows).encode(), "sina"))
+    http = Captures(root / "http")
+    with closing(IncrementStore(root)) as store, store.db:
+        store.seed([])
+        store.plan(DAY, [member(SECURITY)])
+        store.finish(DAY, SECURITY, "daily")
+        store.finish(DAY, SECURITY, "factor")
+        assert collector.collect_minutes(store, DAY, http, lambda: False) == 1
+        coverage = json.loads(store.db.execute("SELECT body FROM coverage WHERE kind='minute'").fetchone()[0])
+        assert coverage["state"] == "partial"
+        assert coverage["missing_regular_labels"] == (239 if initial_sina else 238)
+        if not initial_sina:
+            assert coverage["source"] == backup.SOURCE
+            assert coverage["quarantined"] == 1
+    partial_result = publish_increment(root, release_root=market, free_reserve_bytes=0)
+    partial = MarketRelease(market, partial_result["release_id"])
+    def product(release, start="09:31:00", end="15:00:00"):
+        binding = {"market_release": {**release.receipt(), "root": str(market)}}
+        return minute_prices(binding, SECURITY, f"{DAY}T{start}+08:00", f"{DAY}T{end}+08:00",
+                             release=release)["rows"]
+    old = product(partial)
+    assert len(old) == (1 if initial_sina else 2)
+    assert {r["source"] for r in old} == ({"sina"} if initial_sina else {backup.SOURCE})
+    if initial_sina:
+        assert not product(partial, "09:32:00", "09:34:00")
+        return
+    assert not product(partial, "09:33:00", "09:33:00")  # quarantine is a real hole
+    if repair == "sina":
+        # A different partial Sina capture must not replace the published fragment.
+        primary_rows.extend(native(k) for k in grid[:10])
+        with closing(IncrementStore(root)) as store:
+            collector.reopen_minute_gaps(store, DAY, DAY, retry_sources=True)
+            assert collector.collect_minutes(store, DAY, http, lambda: False) == 1
+            coverage = json.loads(store.db.execute("SELECT body FROM coverage WHERE kind='minute'").fetchone()[0])
+            assert coverage["source"] == backup.SOURCE and coverage["observed_count"] == 2
+        publish_increment(root, release_root=market, free_reserve_bytes=0)
+        assert product(MarketRelease(market)) == old
+        primary_rows[:] = [native(k) for k in grid]
+        with closing(IncrementStore(root)) as store:
+            collector.reopen_minute_gaps(store, DAY, DAY, retry_sources=True)
+            assert collector.collect_minutes(store, DAY, http, lambda: False) == 1
+        publish_increment(root, release_root=market, free_reserve_bytes=0)
+    else:
+        inbox = tmp_path / "inbox"
+        minute = inbox / "minute-shares-cny" / "complete.csv"
+        _csv(minute, [BAR_HEADER, *[["SH.600000", k, 10, 11, 9, 10.1, 10, 100, 1010] for k in grid]])
+        preview = offline_dropbox(market, inbox)
+        assert preview["counts"]["replaced_partial_eastmoney_days"] == 1
+        result = offline_dropbox(market, inbox, confirmed_import=preview["import_id"], expected_parent=partial.sha256)
+        assert result["added_rows"] == 240
+    repaired = product(MarketRelease(market))
+    assert len(repaired) == 240 and {r["source"] for r in repaired} == {repair}
+    assert product(partial) == old

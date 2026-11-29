@@ -260,7 +260,7 @@ def test_price_sample_keeps_overlay_evidence_calendar_st_and_prior_period_filing
     with parent.metadata() as src, ReleaseWriter(root, free_reserve_bytes=0) as writer:
         path = writer.work / "delta.sqlite3"
         with closing(sqlite3.connect(path)) as delta:
-            for name in ("source_assets", "source_aliases", "data_batches", "batch_inputs"):
+            for name in ("source_assets", "source_aliases", "data_batches", "batch_inputs", "release_daily_summary"):
                 delta.execute(src.execute("SELECT sql FROM sqlite_master WHERE name=?", [name]).fetchone()[0])
             alias = list(src.execute("SELECT * FROM source_aliases WHERE instrument_id=? LIMIT 1",
                                      [parent.identifiers[other]]).fetchone())

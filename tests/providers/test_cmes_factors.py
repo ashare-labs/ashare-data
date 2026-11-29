@@ -294,3 +294,86 @@ def test_actual_ex_date_numerical_regressions(tmp_path):
         assert previous_adjusted < Decimal(case["previous_close"])
         assert Decimal(pre["rows"][1]["close"]) == Decimal(case["ex_close"])
         assert Decimal(post["rows"][1]["close"]) > Decimal(case["ex_close"])
+
+
+def test_verified_bao_splice_anchors_and_cutoff(factors):
+    from ashare_data.providers.factor_bridge import adjust_with_bridge
+
+    days = ["2024-01-02", "2024-01-03", "2024-01-04", "2024-01-05", "2024-01-08", "2024-01-09"]
+    base = "2024-01-09T15:30:00+08:00"
+    def fact(day, **body):
+        return dict(effective_date=day, observed_at=day+"T15:10:00+08:00",
+                    asset_sha256="a"*64, record_sha256="b"*64, body=body)
+    data = {days[i]: fact(days[i], coefficients={"backAdjustFactor": v})
+            for i, v in ((0, "10"), (1, "20"), (4, "30"))}
+    coverage = {(SECURITY,d): fact(d, event_expected=d in data, roster_sha256="c"*64) for d in days[1:]}
+    class Facts:
+        def factor_bridge_observations(self, securities, start, end, *, as_of):
+            return ({SECURITY: {d:e for d,e in data.items() if d <= end and e["observed_at"] <= as_of}},
+                    {k:e for k,e in coverage.items() if k[1] <= end and e["observed_at"] <= as_of})
+    def run(mode, cutoff=base):
+        return adjust_with_bridge(bars(), factors, adjustment=mode, basis_date=days[-1],
+                                  facts=Facts(), session_days=days, as_of=cutoff,
+                                  release={"release_id": 12, "manifest_sha256": "d"*64})
+    pre = run("pre")
+    assert [Decimal(r["close"]).quantize(Decimal("0.0001")) for r in pre["rows"]] == [Decimal("3.3333")]*2
+    assert [Decimal(r["close"]) for r in run("post")["rows"]] == [Decimal(20)]*2
+    e = pre["receipt"]["adjustment"]["bridge"]
+    assert e["release"]["release_id"] == 12 and e["historical_pit"] is False
+    assert e["securities"][SECURITY]["overlap_cmes_dates"] == days[:2]
+    with pytest.raises(DataError, match="unambiguous dated capture"):
+        run("pre", "2024-01-09T14:59:00+08:00")
+    data[days[1]]["body"]["coefficients"]["backAdjustFactor"] = "21"
+    with pytest.raises(DataError, match="jump disagrees"):
+        run("pre")
+
+
+def test_bao_coverage_requires_post_close_complete_scope_and_roster():
+    from ashare_data.providers.factor_bridge import FIELDS, bao_factor_coverage
+    import json
+
+    day = "2024-01-09"
+    name = "query_daily_adjust_factor"
+    clock = day+"T16:00:00+08:00"
+    native = dict(code="sh.600000", dividOperateDate=day, foreAdjustFactor="1",
+                  backAdjustFactor="2", adjustFactor="1.1")
+    raw = {
+        name: dict(request={"method": name, "params": {"date":day}}, obs=None,
+                   status="ok", fields=list(FIELDS), observed_at=clock,
+                   capture_sha256="a"*64, rows=[native]),
+        "query_all_stock": dict(request={"method":"query_all_stock","params":{"day":day}},
+                                status="ok", observed_at=clock, capture_sha256="b"*64,
+                                rows=[{"code":"sh.600000"},{"code":"sz.000001"}]),
+    }
+    known = {SECURITY: 1, "000001.XSHE": 2, "600001.XSHG": 3}
+    proofs = {i["security"]:json.loads(i["body"]) for i in bao_factor_coverage(day,raw,known)}
+    assert [(s,p["event_expected"]) for s,p in sorted(proofs.items())] == [("000001.XSHE",False),(SECURITY,True)]
+    raw[name]["observed_at"] = day+"T14:00:00+08:00"
+    assert not bao_factor_coverage(day,raw,known)
+    raw[name]["observed_at"] = clock
+    raw[name]["rows"].append(native.copy())
+    assert not bao_factor_coverage(day,raw,known)
+
+
+def test_factor_pack_cli_binds_original_archives_and_explicit_source_cutoff(tmp_path, capsys):
+    import hashlib
+    from ashare_data.cli.cmes import main
+
+    store = Store.init(tmp_path / "store")
+    hfq, qfq = archives(tmp_path)
+    members_file, proof_file = tmp_path / "members.json", tmp_path / "coverage.json"
+    members_file.write_text(json.dumps({SECURITY: MEMBER}))
+    proof = {"through": "2024-01-05", "source_reference": "fixture upstream coverage bulletin",
+             "archive_sha256": {mode: hashlib.sha256(p.read_bytes()).hexdigest()
+                                for mode, p in (("hfq", hfq), ("qfq", qfq))}}
+    args = ["factor-pack", "--root", str(store.root), "--hfq", str(hfq), "--qfq", str(qfq),
+            "--members", str(members_file), "--source-coverage", str(proof_file)]
+    proof_file.write_text(json.dumps({**proof, "archive_sha256": {"hfq": "0"*64, "qfq": "1"*64}}))
+    assert main(args) == 2
+    assert not (store.root / "cmes_factors").exists()
+    capsys.readouterr()
+    proof_file.write_text(json.dumps(proof))
+    assert main(args) == 0
+    body = json.loads(capsys.readouterr().out)
+    assert body["source_coverage"] == proof
+    assert CMESFactorView(store, body["dataset_id"]).through == "2024-01-05"

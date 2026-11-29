@@ -13,7 +13,7 @@ from ashare_data.providers.cmes import native_security, normalize_security
 from ashare_data.storage.market_release import MarketRelease, ReleaseWriter, atomic_write, canonical, connection
 
 from ashare_data.storage.offline_market import _day
-from ashare_data.storage.sample_references import financial_sample, metadata_source
+from ashare_data.storage.sample_references import financial_sample
 
 SAMPLE_TYPES = ("bars_1d", "bars_1m", "calendar", "security_status", "scheduled_facts", "membership")
 _MEMBERSHIP_GROUP = re.compile(r"(?:csi_index/[0-9]{6}|sw_industry/[0-9]{6}\.SI)")
@@ -50,7 +50,7 @@ def _native_id(security):
 
 
 def _metadata(release, target, ids, securities, types, start, end, summary, batches, assets, financial, batch_keys):
-    with metadata_source(release) as source, closing(sqlite3.connect(target)) as db:
+    with release.metadata() as source, closing(sqlite3.connect(target)) as db:
         _table_copy(source, db, "metadata", schema_only=True)
         db.execute("CREATE TABLE IF NOT EXISTS metadata(key TEXT PRIMARY KEY, value TEXT NOT NULL)")
         db.execute("INSERT INTO metadata VALUES('calendar_scope',?)", (

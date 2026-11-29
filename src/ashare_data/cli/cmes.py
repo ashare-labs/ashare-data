@@ -3,6 +3,7 @@
 import argparse
 import csv
 import json
+from pathlib import Path
 from zipfile import BadZipFile
 
 from ashare_data.core.model import DataError
@@ -32,6 +33,13 @@ def main(argv=None):
     query.add_argument("--table", choices=["bars_1d", "bars_1m"], default="bars_1d")
     query.add_argument("--start", required=True)
     query.add_argument("--end", required=True)
+    factors = sub.add_parser("factor-pack", help="Seal original paired CMES factor ZIPs in an existing Store")
+    factors.add_argument("--root", required=True)
+    factors.add_argument("--hfq", required=True)
+    factors.add_argument("--qfq", required=True)
+    factors.add_argument("--members", required=True, help="JSON object mapping canonical securities to exact CSV members")
+    factors.add_argument("--source-coverage", required=True,
+                         help="JSON with verified source_reference, archive_sha256 pair and explicit through")
     args = parser.parse_args(argv)
     try:
         if args.command == "import":
@@ -41,6 +49,19 @@ def main(argv=None):
                 calendars=args.calendar, st=args.st, securities=args.security, encoding=args.encoding,
                 free_reserve_bytes=int(args.free_reserve_gib * 1024**3),
             )
+        elif args.command == "factor-pack":
+            from ashare_data import Store
+            from ashare_data.providers.cmes import CMESFactorView, import_cmes_factors
+
+            members = json.loads(Path(args.members).read_bytes())
+            proof = json.loads(Path(args.source_coverage).read_bytes())
+            if not isinstance(proof, dict) or not isinstance(proof.get("through"), str):
+                raise ValueError("Source coverage must provide the proven archive cutoff, not its last event")
+            store = Store(args.root)
+            dataset_id = import_cmes_factors(store, hfq_path=args.hfq, qfq_path=args.qfq,
+                                            members=members, through=proof["through"], source_coverage=proof)
+            view = CMESFactorView(store, dataset_id)
+            result = {key: value for key, value in view.describe().items() if key != "sources"}
         else:
             release = MarketRelease(args.root, args.release_id,
                                     expected_manifest_sha256=args.manifest_sha256)

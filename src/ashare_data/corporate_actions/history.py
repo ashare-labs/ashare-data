@@ -921,6 +921,9 @@ class CorporateHistoryView:
             **result,
         )
 
+    def _required_corporate_roles(self, sources, start, end):
+        return ROLES
+
     def coverage(self, securities, *, start, end):
         securities, start, end = self._range(securities, start, end)
         result = []
@@ -1082,7 +1085,7 @@ class CorporateHistoryView:
                         for kind in ("sina_structure", "sina_float")
                     },
                     source_coverage=sources,
-                    provider_tables_captured=ROLES <= covered,
+                    provider_tables_captured=self._required_corporate_roles(sources, start, end) <= covered,
                     covered_table_roles=sorted(covered),
                     economic_schedule_fields_complete=bool(events) and not missing,
                     identity_boundaries=[

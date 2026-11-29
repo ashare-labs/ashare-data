@@ -17,6 +17,7 @@ from ashare_data.financials import tables as ft
 from ashare_data.providers.cmes import native_security
 from ashare_data.providers.daily_sources import session_labels
 from ashare_data.providers.eastmoney_minute import SOURCE as EASTMONEY_MINUTE, SERIES as EASTMONEY_SERIES
+from ashare_data.storage import daily_metadata
 from ashare_data.storage.daily_increment import (
     COMPLETE_COVERAGE,
     FINAL_JOBS,
@@ -151,6 +152,8 @@ def clone_baseline(base, output):
         release = MarketRelease(base.root, number)
         manifest = release.manifest
         objects = [manifest["metadata"], *manifest["files"], *manifest.get("evidence", [])]
+        if manifest.get(daily_metadata.CONTRACT):
+            objects.append(manifest[daily_metadata.CONTRACT]["object"])
         for obj in objects:
             source = release.verify(obj)
             target = root / obj["path"]
@@ -183,42 +186,55 @@ def _copy_parent_metadata(parent, target_path, *, compact_staging=True):
     target_path.unlink(missing_ok=True)
     source_size = parent.metadata_path.stat().st_size
     compacted_from = None
-    db = sqlite3.connect(target_path)
-    if not compact_staging or source_size <= COMPACT_THRESHOLD_BYTES:
-        with parent.metadata() as source:
-            source.backup(db, pages=65536)
-        return db, compacted_from
-    compacted_from = dict(
-        release_id=parent.release_id,
-        manifest_sha256=parent.sha256,
-        metadata=parent.manifest["metadata"],
-        retained_tables="all registry/financial/consumer tables; omitted only cmes_rejections and non-consumer cmes_business_selection/conflicts",
-    )
-    db.executescript("PRAGMA journal_mode=OFF; PRAGMA synchronous=OFF; PRAGMA page_size=4096;")
-    with parent.metadata() as src:
-        for name, ddl in src.execute(
-            "SELECT name, sql FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name"
-        ):
-            db.execute(ddl)
-            if name == "cmes_rejections":
-                continue
-            if name in {"cmes_business_selection", "cmes_business_conflicts"}:
-                marks = ",".join("?" for _ in _CONSUMER_SELECTION_TABLES)
-                cursor = src.execute(
-                    f'SELECT * FROM "{name}" WHERE table_name IN ({marks})',
-                    _CONSUMER_SELECTION_TABLES,
-                )
+    db = sqlite3.connect(target_path, uri=True)
+    try:
+        delta = daily_metadata.overlay_path(parent, verify_digest=True)
+        # Explicit descriptor opens the immutable base only; TEMP overlay views are not
+        # preserved by SQLite backup. Replay its small delta after materializing the base.
+        with parent.metadata(parent.manifest["metadata"]) as src:
+            if not compact_staging or source_size <= COMPACT_THRESHOLD_BYTES:
+                src.backup(db, pages=65536)
             else:
-                cursor = src.execute(f'SELECT * FROM "{name}"')
-            while batch := cursor.fetchmany(8192):
-                placeholders = ",".join("?" for _ in batch[0])
-                db.executemany(f'INSERT INTO "{name}" VALUES ({placeholders})', batch)
-        for _, ddl in src.execute(
-            "SELECT name, sql FROM sqlite_master WHERE type='index' AND sql IS NOT NULL ORDER BY name"
-        ):
-            db.execute(ddl)
+                compacted_from = dict(
+                    release_id=parent.release_id,
+                    manifest_sha256=parent.sha256,
+                    metadata=parent.manifest["metadata"],
+                    retained_tables="all registry/financial/consumer tables; omitted only cmes_rejections and non-consumer cmes_business_selection/conflicts",
+                )
+                _compact_parent_tables(src, db)
+        if delta is not None:
+            daily_metadata.fold(db, delta)
+        return db, compacted_from
+    except Exception:
+        db.close()
+        target_path.unlink(missing_ok=True)
+        raise
+
+
+def _compact_parent_tables(source, db):
+    db.executescript("PRAGMA journal_mode=OFF; PRAGMA synchronous=OFF; PRAGMA page_size=4096;")
+    for name, ddl in source.execute(
+        "SELECT name, sql FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name"
+    ):
+        db.execute(ddl)
+        if name == "cmes_rejections":
+            continue
+        if name in {"cmes_business_selection", "cmes_business_conflicts"}:
+            marks = ",".join("?" for _ in _CONSUMER_SELECTION_TABLES)
+            cursor = source.execute(
+                f'SELECT * FROM "{name}" WHERE table_name IN ({marks})',
+                _CONSUMER_SELECTION_TABLES,
+            )
+        else:
+            cursor = source.execute(f'SELECT * FROM "{name}"')
+        while batch := cursor.fetchmany(8192):
+            placeholders = ",".join("?" for _ in batch[0])
+            db.executemany(f'INSERT INTO "{name}" VALUES ({placeholders})', batch)
+    for _, ddl in source.execute(
+        "SELECT name, sql FROM sqlite_master WHERE type='index' AND sql IS NOT NULL ORDER BY name"
+    ):
+        db.execute(ddl)
     db.commit()
-    return db, compacted_from
 
 
 def _table_columns(db, table):
@@ -288,7 +304,7 @@ def metadata(store, parent, writer, days, digest, batch_id, *, compact_staging=T
     )
     if compacted_from is not None:
         db.execute(
-            "INSERT OR REPLACE INTO release_contracts VALUES('retained_cmes_staging_metadata',?)",
+            "INSERT OR IGNORE INTO release_contracts VALUES('retained_cmes_staging_metadata',?)",
             (canonical(compacted_from).decode(),),
         )
     for row in store.db.execute("SELECT * FROM instruments ORDER BY instrument_id"):
@@ -384,7 +400,7 @@ def metadata(store, parent, writer, days, digest, batch_id, *, compact_staging=T
             input_identity=offline_import,
             trade_dates=days,
             source="cmes",
-            mutation="append missing keys or replace a partial Sina day with a complete CMES day",
+            mutation="append missing keys or replace a partial public minute day with a complete CMES day",
         )
         _insert_batch(db, batch_id, digest, parent.release_id + 1, contract)
         if store.db.execute("SELECT 1 FROM observations WHERE frequency='1m' LIMIT 1").fetchone():
@@ -503,15 +519,24 @@ def metadata(store, parent, writer, days, digest, batch_id, *, compact_staging=T
     return db, path, contract, gaps
 
 
-def _update_daily_summary(meta, combined_files):
+def _update_daily_summary(meta, combined_files, changed=None):
     cols = _table_columns(meta, "release_daily_summary")
     has_series = "series_id" in cols
-    meta.execute("DELETE FROM release_daily_summary")
+    if changed is None:
+        meta.execute("DELETE FROM release_daily_summary")
+    elif has_series:
+        meta.executemany("DELETE FROM release_daily_summary WHERE instrument_id=? AND series_id=?", changed)
+    else:
+        meta.executemany("DELETE FROM release_daily_summary WHERE instrument_id=?", {(i,) for i, _ in changed})
+    changed_ids = {(i,) for i, _ in changed} if changed is not None and not has_series else None
     by_key = {}
     for item in combined_files:
         if item["table"] != "bars_1d":
             continue
-        key = (item["instrument_id"], item["series_id"]) if has_series else (item["instrument_id"],)
+        instrument_series = (item["instrument_id"], item["series_id"])
+        key = instrument_series if has_series else (instrument_series[0],)
+        if changed is not None and (instrument_series not in changed if has_series else key not in changed_ids):
+            continue
         by_key.setdefault(key, []).append(item)
     for key, rows in sorted(by_key.items()):
         total_rows = sum(r["rows"] for r in rows)
@@ -633,8 +658,9 @@ def build_candidate(root, day, output):
                         )
                         replace_partial = _replace_partial_minute(
                             parent_present, instrument_id, day, series, existing_series, accepted)
-                        if replace_partial and series == 7:
-                            evict_days.add(("bars_1m", 6, instrument_id, day))
+                        if replace_partial:
+                            evict_days.update(("bars_1m", superseded, instrument_id, day)
+                                              for superseded in _evicted_minute_series(series, existing_series))
                         elif existing_series and series not in existing_series and not replace_partial:
                             counts["resolved_unused"] += len(accepted)
                             continue
@@ -788,9 +814,13 @@ def build_candidate(root, day, output):
                             x.get("scope_start", x["first_date"]),
                         )
                     )
-                    _update_daily_summary(meta, current_files)
+                    _update_daily_summary(meta, current_files, {
+                        (item["instrument_id"], item["series_id"])
+                        for item in scoped_incoming if item["table"] == "bars_1d"
+                    })
                     meta.commit()
                 manifest = dict(parent.manifest)
+                manifest.pop(daily_metadata.CONTRACT, None)
             finally:
                 meta.close()
             manifest.update(
@@ -848,12 +878,22 @@ def _regular_minute_count(rows, day):
 
 
 def _replace_partial_minute(observed, instrument, day, series, existing, rows):
-    """Permit a second provider only on an incomplete Sina day."""
+    """A cross-source repair replaces a partial day, never fills its holes."""
     present = observed["partial_1m"].get((instrument, day))
-    if series not in {7, EASTMONEY_SERIES} or existing != {6} or present is None:
+    if present is None:
         return False
-    incoming = _regular_minute_count(rows, day)
-    return incoming > present if series == 7 else incoming == 240
+    if existing == {EASTMONEY_SERIES} and series in {6, 7}:
+        return _regular_minute_count(rows, day) == 240
+    if existing == {6} and series in {7, EASTMONEY_SERIES}:
+        incoming = _regular_minute_count(rows, day)
+        return incoming > present if series == 7 else incoming == 240
+    return False
+
+
+def _evicted_minute_series(series, existing):
+    # Preserve explicit Sina reads beneath a complete Eastmoney replacement.
+    # All other eligible repairs must evict the superseded partial series.
+    return existing if series != EASTMONEY_SERIES else ()
 
 
 def _select_day_rows(raw, frequency, priority, counts):
@@ -870,14 +910,12 @@ def _select_day_rows(raw, frequency, priority, counts):
         }
         def rank(source):
             rows = valid[source]
-            complete = len(rows) >= 240 and _regular_minute_count(rows, rows[0]["trade_date"]) == 240
-            return (not complete, {"cmes": 0, "sina": 1, EASTMONEY_MINUTE: 2}.get(source, 3),
+            regular = _regular_minute_count(rows, rows[0]["trade_date"]) if rows else 0
+            return (not rows, regular < 240, not regular,
+                    {"cmes": 0, "sina": 1, EASTMONEY_MINUTE: 2}.get(source, 3),
                     priority.get(source, 99), source)
         candidates = sorted(by_source, key=rank)
         chosen_source = candidates[0]
-        if chosen_source == EASTMONEY_MINUTE and rank(chosen_source)[0]:
-            counts["quarantined"] += sum(len(rows) for rows in by_source[chosen_source].values())
-            return []
         for other_source in candidates[1:]:
             counts["resolved_unused"] += sum(len(rows) for rows in by_source[other_source].values())
         counts["quarantined"] += sum(len(rows) for rows in by_source[chosen_source].values() if len(rows) != 1)
@@ -1103,11 +1141,6 @@ def publish_increment(
             target, budget_bytes=cap, free_reserve_bytes=reserve
         ) as writer:
             parent = MarketRelease(target)
-            require(
-                not parent.manifest.get("daily_metadata_delta"),
-                "INCREMENT_DAILY_DELTA",
-                "This publisher cannot merge the active legacy daily metadata delta; retain the current publisher",
-            )
             if offline_import is not None and offline_import in parent.manifest.get("offline_bar_imports", {}):
                 return dict(parent.receipt(), unchanged=True, already_applied=True, added_rows=0)
             require(
@@ -1258,8 +1291,9 @@ def publish_increment(
                             observed, instrument_id, day, series, existing_series, day_accepted)
                         if offline_import is not None:
                             replace_partial = replace_partial and _regular_minute_count(day_accepted, day) == 240
-                        if replace_partial and series == 7:
-                            evict_days.add(("bars_1m", 6, instrument_id, day))
+                        if replace_partial:
+                            evict_days.update(("bars_1m", superseded, instrument_id, day)
+                                              for superseded in _evicted_minute_series(series, existing_series))
                         elif existing_series and series not in existing_series and not replace_partial:
                             # Never mix providers inside a published security/day.
                             counts["resolved_unused"] += len(day_accepted)
@@ -1417,13 +1451,17 @@ def publish_increment(
                         written_objects=written_objects,
                         evict_days=evict_days,
                     )
-                _update_daily_summary(meta, combined)
+                _update_daily_summary(meta, combined, {
+                    (item["instrument_id"], item["series_id"])
+                    for item in new_descriptors if item["table"] == "bars_1d"
+                })
                 meta.commit()
             finally:
                 meta.close()
             published_map.update(day_digests)
             adopted_days_sorted = {k: sorted(v) for k, v in adopted_days_by_table.items()}
             manifest = dict(parent.manifest)
+            manifest.pop(daily_metadata.CONTRACT, None)
             manifest.update(
                 metadata=writer.object(meta_path, "sqlite3"),
                 files=combined,

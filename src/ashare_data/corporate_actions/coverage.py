@@ -47,7 +47,12 @@ def covered_roles(source, start, end, *, empty_only=False):
     if tables is None or not document["start"] <= start <= end <= document["end"]:
         return set()
     try:
-        if str(timestamp(source["coverage_observed_at"]).date()) <= end:
+        at = timestamp(source["coverage_observed_at"])
+        if source.get("kind") in {"scheduled_sina_actions", "cmes"}:
+            # The run is post-close. It attests only the captured, declared ledger.
+            if at.isoformat()[:19] < end + "T15:00:00":
+                return set()
+        elif str(at.date()) <= end:
             return set()
     except (KeyError, TypeError, ValueError, DataError):
         return set()

@@ -550,14 +550,14 @@ def minute_prices(config, security, start, end, source="canonical", *, release=N
     fallback_dates = set()
     if source == "canonical" and alternate in chosen and primary in chosen:
         # Selection is at the whole-security/day grain, even for an intraday sub-range.
-        # The publisher only admits a validated complete Eastmoney day; explicit
-        # source="sina" still reads the original partial data unchanged.
-        complete = release.read("bars_1m", security, a.replace(hour=0, minute=0),
+        # A partial Eastmoney day is standalone; where both series exist,
+        # Eastmoney is complete and source="sina" still exposes its partial data.
+        eastmoney = release.read("bars_1m", security, a.replace(hour=0, minute=0),
                                 b.replace(hour=23, minute=59), series_id=alternate)
-        fallback_dates = {r["trade_date"] for r in complete}
+        fallback_dates = {r["trade_date"] for r in eastmoney}
         for day in fallback_dates:
             observed_days[day] = alternate
-        raw.extend(row for row in complete if a <= row["label_at"] <= b)
+        raw.extend(row for row in eastmoney if a <= row["label_at"] <= b)
     else:
         alternate = None
     for chosen_series in chosen:

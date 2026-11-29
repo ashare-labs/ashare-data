@@ -35,6 +35,8 @@ from ashare_data.storage.market_release import (
 )
 
 CONTRACT = "native_macro_sources"
+CONTRACT_OBJECT = "native_macro_metadata"
+ADMISSION = "native-macro-admission"
 VERSION = "ad.native-macro-release.v1"
 CANDIDATE = "ad.native-macro-candidate.v1"
 SOURCE = "eastmoney_datacenter"
@@ -518,8 +520,6 @@ def compose(writer, parent, candidate_root, *, boundary):
         path = Path(stream.name)
     try:
         with closing(sqlite3.connect(path)) as db:
-            with parent.metadata() as original:
-                original.backup(db)
             db.execute(
                 "CREATE TABLE IF NOT EXISTS release_contracts(name TEXT PRIMARY KEY,body TEXT NOT NULL)"
             )
@@ -535,8 +535,8 @@ def compose(writer, parent, candidate_root, *, boundary):
     counts["native_macro:" + candidate["bundle_id"]] = candidate["counts"]
     value = dict(
         parent.manifest,
-        metadata=metadata,
         evidence=evidence,
+        **{CONTRACT_OBJECT: metadata},
         input_dispositions=counts,
         **{CONTRACT: contract},
         change_set={"kind": CONTRACT, "candidate_id": candidate["candidate_id"]},
@@ -551,7 +551,8 @@ def verify_contract(root, manifest):
         f for f in manifest.get("evidence", []) if f.get("kind", "").startswith("native_macro_")
     ]
     require(
-        bool(contract) or not native, "MACRO_CONTRACT", "Native macro objects need their contract"
+        bool(contract) or (not native and CONTRACT_OBJECT not in manifest),
+        "MACRO_CONTRACT", "Native macro objects need their contract"
     )
     if not contract:
         return
@@ -650,7 +651,7 @@ def verify_contract(root, manifest):
     )
     for item in {x["path"]: x for x in objects}.values():
         verify_object(root, item)
-    metadata = verify_object(root, manifest["metadata"])
+    metadata = verify_object(root, manifest.get(CONTRACT_OBJECT, manifest["metadata"]))
     with closing(sqlite3.connect(metadata.as_uri() + "?mode=ro&immutable=1", uri=True)) as db:
         stored = db.execute(
             "SELECT body FROM release_contracts WHERE name=?", (CONTRACT,)
@@ -668,6 +669,7 @@ def publication_guard(writer, manifest, prior, pointer, permit):
     if (
         not before
         and not after
+        and CONTRACT_OBJECT not in manifest
         and not any(
             x.get("kind", "").startswith("native_macro_") for x in manifest.get("evidence", [])
         )
@@ -684,6 +686,9 @@ def publication_guard(writer, manifest, prior, pointer, permit):
                 "MACRO_HISTORY",
                 "Preserve native source identities and every previous bundle",
             )
+    if before == after and prior is not None:
+        require(manifest.get(CONTRACT_OBJECT) == prior.get(CONTRACT_OBJECT),
+                "MACRO_HISTORY", "Preserve the immutable native macro sidecar")
     if before != after:
         require(
             pointer is not None,
@@ -712,6 +717,11 @@ def publication_guard(writer, manifest, prior, pointer, permit):
             "MACRO_HISTORY",
             "Macro consumption must preserve every existing market/evidence object",
         )
+        if CONTRACT_OBJECT in manifest:
+            require(manifest["metadata"] == prior["metadata"] and
+                    manifest.get("daily_metadata_delta") == prior.get("daily_metadata_delta"),
+                    "MACRO_IDENTITIES", "A macro sidecar cannot modify common market metadata")
+            return
         path = verify_object(writer.root, manifest["metadata"])
         with closing(sqlite3.connect(path.as_uri() + "?mode=ro&immutable=1", uri=True)) as db:
             db.execute(
@@ -738,3 +748,26 @@ def publication_guard(writer, manifest, prior, pointer, permit):
                     "MACRO_IDENTITIES",
                     "Macro consumption must preserve existing security identities exactly",
                 )
+
+def admitted_bundle_ids(release, cutoff):
+    """Use the existing Mini readback receipt, never just the source observation time."""
+    moment = datetime.fromisoformat(cutoff)
+    require(moment.utcoffset() is not None, "MACRO_TIME", "Use an aware strategy execution time")
+    eligible = []
+    for chain in release.manifest.get(CONTRACT, {}).get("chains", {}).values():
+        for bundle in chain["bundles"]:
+            path = release.root / ADMISSION / (bundle["bundle_id"] + ".json")
+            if not path.is_file():
+                continue
+            item = json.loads(path.read_text())
+            available = datetime.fromisoformat(item["readback_at"])
+            require(item["schema"] == "ad.native-macro-admission.v1" and available.utcoffset() is not None
+                    and item["bundle_id"] == bundle["bundle_id"]
+                    and item["candidate_id"] == bundle["candidate_id"]
+                    and item["parent_sha256"] == bundle["parent"]["sha256"]
+                    and item["release_id"] == bundle["parent"]["release_id"] + 1 <= release.release_id
+                    and (item["release_id"] < release.release_id or item["manifest_sha256"] == release.sha256),
+                    "MACRO_ADMISSION", "Macro admission differs from the selected release lineage")
+            if available <= moment:
+                eligible.append(bundle["bundle_id"])
+    return eligible

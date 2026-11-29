@@ -271,3 +271,52 @@ def test_only_two_explicit_empty_action_tables_clear_pending(tmp_path, second, c
     [coverage], gaps = src.sina_observations(root, day)
     assert (not gaps) == complete
     assert json.loads(coverage["body"])["state"] == ("provider_reported_empty" if complete else "empty_unknown")
+
+
+@pytest.mark.parametrize("broken", [False, True])
+def test_fact_cli_separates_provider_not_supplied_from_parse_failure(market, tmp_path, monkeypatch, capsys, broken):
+    from ashare_data.cli import main
+    from ashare_data.product.collection_status import facts_run
+
+    day = "2026-10-26"
+    updater, stage = tmp_path / "updater", tmp_path / "stage"
+    updater.mkdir()
+    with sqlite3.connect(updater / "control.sqlite3") as db:
+        db.executescript("CREATE TABLE calendar(day TEXT, is_open INTEGER); INSERT INTO calendar VALUES('2026-10-26', 0)")
+    capture = stage / day / "sina"
+    src.prepare_sina(capture, day, [S], lookback_days=550)
+    _, spec, tasks = e.load_batch(capture)
+    for task in tasks:
+        if task["kind"] == "sina_actions":
+            raw = _sina_html([("sharebonus_1", [["分红方案(每10股)", "派息(税前)(元)"], ["暂无分红数据"]]),
+                              ("sharebonus_2", [["配股方案(每10股配股股数)", "基准股本(股)"], ["暂无配股数据"]])])
+        elif broken and task["kind"] == "sina_balance":
+            raw = b"not json"
+        else:
+            raw = e.encoded(dict(result=dict(status=dict(code=0),
+                       data=dict(report_count=0, report_date=[], report_list={}))))
+        receipt = dict(task_id=task["id"], attempts=[dict(response_sha256=e.digest(raw))], observed_at=NOW,
+                       raw=e.artifact(capture, f"raw/{task['id']}.gz", gzip.compress(raw)))
+        e.normalize_saved(capture, spec, task, receipt, raw)
+        e.atomic(capture / "receipts" / (task["id"] + ".json"), e.encoded(receipt))
+    monkeypatch.setattr(e, "run", lambda *a, **k: None)
+    code = main(["scheduled-facts", "run", "--release-root", str(market), "--updater-root", str(updater),
+                 "--stage", str(stage), "--date", day, "--security", S])
+    out = json.loads(capsys.readouterr().out)
+    assert out["publication_state"] == "published"
+    assert out["error_count"] == code == int(broken)
+    assert out["provider_limitations"] == {"provider_report_not_supplied": 3 - int(broken)}
+    status = facts_run(stage / day / "result.json")
+    assert status["status"] == ("failed" if broken else "succeeded")
+    assert status["health"]["provider_limited_count"] == 3 - int(broken)
+
+
+def test_baseline_snapshot_dates_remain_source_null():
+    from ashare_data.product.released_corporate import _observation
+
+    event = _observation(dict(source="cmes", event_type="distribution", event_id="baseline", security=S,
+                              ex_date="2026-10-26", record_date="2026-10-23", gross_cash="0.187",
+                              bonus_ratio="0.1", shares_tradable_date="2026-10-27"), {})
+    assert event["fields"]["payment_date"] is None
+    assert event["fields"].get("share_credit_date") is None
+    assert event["fields"]["new_shares_tradable_date"] == "2026-10-27"

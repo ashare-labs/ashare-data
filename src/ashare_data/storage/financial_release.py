@@ -737,7 +737,7 @@ def table_set_hash(evidence):
     return t.identity("table-set", sorted(items, key=lambda x: (x["table"], x["partition_key"])))
 
 
-def verify_manifest_contract(root, manifest):
+def verify_manifest_contract(root, manifest, *, inherited=()):
     """Publication guard also protects financial tables during later market updates."""
     contract = manifest.get(CONTRACT_NAME)
     files = [f for f in manifest.get("evidence", []) if f.get("kind") == "financial_table"]
@@ -751,12 +751,14 @@ def verify_manifest_contract(root, manifest):
             and manifest["financial_table_validation"]["table_set_sha256"] == actual,
             "FIN_CONTRACT", "Financial table set was changed without reconciliation")
     seen = set()
+    published = {(f["table"], f["partition_key"]): f for f in inherited if f.get("kind") == "financial_table"}
     for item in files:
         key = (item["table"], item["partition_key"])
         require(item["table"] in t.TABLES and key not in seen and item["key_value_mismatches"] == 0,
                 "FIN_CONTRACT", "Unknown, duplicate or unreconciled financial partition")
         seen.add(key)
-        verify_object(root, item)
+        if published.get(key) != item:
+            verify_object(root, item)
     metadata = verify_object(root, manifest["metadata"])
     with sqlite3.connect(metadata.as_uri() + "?mode=ro&immutable=1", uri=True) as db:
         stored = db.execute("SELECT body FROM release_contracts WHERE name=?", (CONTRACT_NAME,)).fetchone()

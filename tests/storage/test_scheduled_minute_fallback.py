@@ -149,7 +149,7 @@ def test_source_selection_does_not_stitch_incomplete_days():
     ts = "2024-01-03T09:31:00+08:00"
     rows = [dict(source=s, trade_date=DAY, label_at=ts) for s in ("sina", backup.SOURCE)]
     assert _select_day_rows(rows, "1m", {}, Counter()) == rows[:1]
-    assert _select_day_rows(rows[1:], "1m", {}, Counter()) == []
+    assert _select_day_rows(rows[1:], "1m", {}, Counter()) == rows[1:]
 
 
 def test_postclose_skips_known_market_holiday(tmp_path, monkeypatch):

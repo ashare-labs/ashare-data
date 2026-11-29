@@ -265,12 +265,14 @@ def job_active(path):
 def facts_run(path):
     result = read(path)
     when = datetime.fromtimestamp(Path(path).stat().st_mtime, CHINA)
-    failed = result.get("disclosure_discovery", {}).get("state") == "error"
+    errors = result.get("error_count", int(result.get("disclosure_discovery", {}).get("state") == "error"))
     pending = sum(result.get("pending", {}).values())
+    limitations = sum(result.get("provider_limitations", {}).values())
     return {"actual_run_at": result.get("actual_run_at") or when.isoformat(),
             "report_day": result.get("date"),
-            "status": "failed" if failed else "deferred" if pending else "succeeded",
-            "health": {"incomplete_count": pending, "errored_count": int(failed)}}
+            "status": "failed" if errors else "deferred" if pending else "succeeded",
+            "health": {"incomplete_count": pending, "errored_count": errors,
+                       "provider_limited_count": limitations}}
 
 
 def load_jobs(sources, now=None):
@@ -422,6 +424,7 @@ def evaluate(config, formal, jobs, now, *, storage_error=False):
             "completed": health.get("complete_count"),
             "errors": health.get("errored_count"),
             "incomplete": health.get("incomplete_count"),
+            "provider_limitations": health.get("provider_limited_count"),
         })
     return {
         "schema": SCHEMA, "generated_at": now.isoformat(),
