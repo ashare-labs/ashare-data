@@ -115,9 +115,11 @@ def test_implemented_cmes_cash_dividend_projects_zero_stock_ratios_without_mutat
     assert projected["bonus_share_ratio"] == "0"
     assert projected["capitalization_share_ratio"] == "0"
     assert projected["record_date"] is None
-    assert projected["payment_date"] == DAY
+    # Source projection preserves the missing date; only the simulation model may assume it.
+    assert projected["payment_date"] is None and row["payment_date"] is None
+    assert any(x.get("field") == "payment_date" for x in value["issues"])
     assert not any(
-        x.get("field") in {"record_date", "payment_date", "bonus_share_ratio", "capitalization_share_ratio", "share_credit_date", "new_shares_tradable_date"}
+        x.get("field") in {"record_date", "bonus_share_ratio", "capitalization_share_ratio", "share_credit_date", "new_shares_tradable_date"}
         for x in value["issues"]
     )
 
