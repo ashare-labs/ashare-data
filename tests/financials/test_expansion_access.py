@@ -499,3 +499,14 @@ class HistoricalBindingTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def test_expired_rate_limit_wait_never_sleeps_negative(monkeypatch):
+    from ashare_data.financials import expansion
+
+    observed = iter((10.5, 12.0))
+    intervals = []
+    monkeypatch.setattr(expansion.time, "monotonic", lambda: next(observed))
+    monkeypatch.setattr(expansion.time, "sleep", intervals.append)
+    expansion._wait_until(11.0, lambda: False)
+    assert intervals == [0.5]

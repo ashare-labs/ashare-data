@@ -544,6 +544,14 @@ def load_batch(root):
     return root, manifest, json.loads((root / "tasks.json").read_text())
 
 
+def _wait_until(deadline, stopping):
+    while not stopping():
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        time.sleep(min(1, remaining))
+
+
 def run(root, max_jobs=0, interval=2.0, *, fetcher=None, normalizer=None, adaptive=False,
         authenticated=False, minimum_interval=2.0, stop_paths=(), retain_temporaries=False):
     fetcher = fetcher or fetch
@@ -602,8 +610,7 @@ def run(root, max_jobs=0, interval=2.0, *, fetcher=None, normalizer=None, adapti
                 if raw is None:
                     delay = max(interval, host_state.get("interval", interval)) - (time.monotonic() - last_request)
                     until = time.monotonic() + max(0, delay)
-                    while time.monotonic() < until and not stopping():
-                        time.sleep(min(1, until - time.monotonic()))
+                    _wait_until(until, stopping)
                     if stopping():
                         break
                     attempt = {"started_at": now(), "url": task["url"], "authenticated": authenticated}
