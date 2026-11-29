@@ -44,6 +44,32 @@ def open_release(config, *, release=None):
     )
 
 
+def _captured_response_assets(db, instrument_ids):
+    # Joining both TEMP union views materializes the huge CMES alias registry.
+    # Keep all base/delta matches, but drive the base joins from the response
+    # key range and scan only the small delta when it provides the aliases.
+    schemas = ["main"]
+    if any(row[1] == "daily_delta" for row in db.execute("PRAGMA database_list")):
+        schemas.append("daily_delta")
+    marks = ",".join("?" for _ in instrument_ids)
+    seen = set()
+    for aliases in schemas:
+        for assets in schemas:
+            a = f"{assets}.source_assets a"
+            i = f"{aliases}.source_aliases i"
+            driver, joined = (a, i) if aliases == "main" else (i, a)
+            rows = db.execute(
+                f"SELECT DISTINCT a.body FROM {driver} CROSS JOIN {joined} "
+                f"ON i.source_version=a.asset_id WHERE i.instrument_id IN ({marks}) "
+                "AND a.asset_id >= 'response:' AND a.asset_id < 'response;'",
+                instrument_ids,
+            )
+            for (body,) in rows:
+                if body not in seen:
+                    seen.add(body)
+                    yield body
+
+
 class FrozenDailyStore(LocalDailyStore):
     def __init__(self, release):
         self.release = release
@@ -268,14 +294,8 @@ class ReleasedDailyProduct(LocalDailyProduct):
             selected = ids[first:first + 400]
             if not missing:
                 break
-            assets = store.db.execute(
-                "SELECT DISTINCT a.body FROM source_assets a JOIN source_aliases i "
-                "ON i.source_version=a.asset_id WHERE a.asset_id LIKE 'response:%' "
-                "AND i.instrument_id IN (" + ",".join("?" for _ in selected) + ")",
-                selected,
-            )
-            for item in assets:
-                asset = json.loads(item[0])
+            for body in _captured_response_assets(store.db, selected):
+                asset = json.loads(body)
                 receipt = asset.get("receipt")
                 if receipt is None or digest(receipt) not in missing:
                     continue
