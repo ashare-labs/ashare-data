@@ -5,6 +5,7 @@ The admitted evidence is frozen into the ordinary product publication as before.
 """
 
 from collections import defaultdict
+from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 
@@ -92,6 +93,8 @@ class ReleasedReferences:
                 require(row["instrument_id"] == self.release.identifiers[row["security"]],
                         "PRODUCT_REFERENCE_IDENTITY", "Reference identity differs from this release")
                 target[row["security"], row["trade_date"]].append(row)
+        scheduled = self.release.scheduled_facts().security_statuses(
+            securities, start, end, as_of=datetime.now(timezone.utc).isoformat())
         daily = {(r["security"], r["date"]): r for r in prices}
         states, admissions, gaps = [], [], []
         for sid in securities:
@@ -109,6 +112,15 @@ class ReleasedReferences:
                                      ("reference_price", row.get("preclose"))):
                     if value is not None and origin["row_hash"] and origin["response_id"]:
                         candidates[field].append((value, origin))
+                if key in scheduled:
+                    item = scheduled[key]
+                    ref = dict(table="reference.scheduled_facts", source=item["source"],
+                               observation_id=item["record_sha256"], source_asset_sha256=item["asset_sha256"],
+                               observed_at=item["observed_at"], release_id=self.release.release_id,
+                               manifest_sha256=self.release.sha256)
+                    for field, name in (("suspended", "suspended"), ("is_st", "st")):
+                        if item["body"].get(name) is not None:
+                            candidates[field].append((item["body"][name], ref))
                 for item in statuses[key]:
                     for field, native in (("suspended", "is_paused"), ("is_st", "is_st")):
                         value = {"0": False, "1": True}.get(item[native])

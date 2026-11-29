@@ -34,7 +34,7 @@ BULK = {
     "query_daily_history_k_ETF": ("9A", "9B"),
     "query_daily_adjust_factor": ("9C", "9D"),
 }
-PAGED = {"query_stock_basic", "query_all_stock", "query_trade_dates"}
+PAGED = {"query_stock_basic", "query_all_stock", "query_trade_dates", "query_dividend_data"}
 
 
 def decode_bulk(raw, sent, request):

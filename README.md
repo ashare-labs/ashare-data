@@ -66,6 +66,7 @@ daily = release.read("bars_1d", "600000.XSHG", "2024-01-02", "2024-01-31")
 
 - [在线行情与不可变快照](docs/market-data.md)：`Client` 近期行情与缓存管理、`Store` / `DataView` 不可变快照导入发布、`export_minute_research` 分钟研究导出。
 - [本地日线与分钟主库](docs/local-daily.md)：`LocalDailyStore` 建库与增量更新、`MarketRelease` 统一发布与读取、早期历史及分钟覆盖规范。
+- [离线行情补包与开发样本](docs/offline-market-tools.md)：对照正式库预览补包、一键发布缺行，按固定版本导出 Air 测试样本。
 - [数据源与免费增量采集](docs/providers.md)：新浪、BaoStock、TDX、zzshare 适配器，聚宽观察录制导入，以及 198+19 项免费公开源增量采集与宏观发布。
 - [参考数据与公司行动](docs/reference-and-actions.md)：交易日历、停牌/ST 状态、源前收、上市事实、历史市场状态视图及分红送转复权计算。
 - [财务数据与质量台账](docs/financials.md)：三大财务报表 schema、披露日可见性过滤、`FinancialTables` / `FinancialPIT` 点位查询与跨源质量分类台账。

@@ -3,6 +3,7 @@
 from collections import Counter
 from contextlib import closing
 from datetime import date, datetime, timedelta, timezone
+from functools import lru_cache
 import hashlib
 import json
 import os
@@ -14,6 +15,8 @@ import pandas as pd
 from ashare_data.core.model import require
 from ashare_data.financials import tables as ft
 from ashare_data.providers.cmes import native_security
+from ashare_data.providers.daily_sources import session_labels
+from ashare_data.providers.eastmoney_minute import SOURCE as EASTMONEY_MINUTE, SERIES as EASTMONEY_SERIES
 from ashare_data.storage.daily_increment import (
     COMPLETE_COVERAGE,
     FINAL_JOBS,
@@ -265,7 +268,7 @@ def _insert_batch(db, batch_id, digest, release_id, contract):
     )
 
 
-def metadata(store, parent, writer, days, digest, batch_id, *, compact_staging=True):
+def metadata(store, parent, writer, days, digest, batch_id, *, compact_staging=True, offline_import=None):
     days = [days] if isinstance(days, str) else sorted(days)
     path = writer.work / "increment-metadata.sqlite3"
     db, compacted_from = _copy_parent_metadata(parent, path, compact_staging=compact_staging)
@@ -306,14 +309,15 @@ def metadata(store, parent, writer, days, digest, batch_id, *, compact_staging=T
                     row["name"],
                     "provider identifier; issuer lineage unverified",
                     {"SH": "XSHG", "SZ": "XSHE", "BJ": "BJ"}[row["venue"]],
-                    "equity",
+                    json.loads(row["body"]).get("asset_class", "equity"),
                 ),
             )
             _insert_identifier(db, row["security"], row["instrument_id"], digest)
-        db.execute(
-            "INSERT OR REPLACE INTO increment_instruments VALUES(?,?)",
-            (row["security"], canonical(dict(row)).decode()),
-        )
+        if offline_import is None:
+            db.execute(
+                "INSERT OR REPLACE INTO increment_instruments VALUES(?,?)",
+                (row["security"], canonical(dict(row)).decode()),
+            )
     if db.execute("SELECT 1 FROM sqlite_master WHERE name='calendar'").fetchone():
         cal_cols = _table_columns(db, "calendar")
         for (open_day,) in store.db.execute(
@@ -374,6 +378,34 @@ def metadata(store, parent, writer, days, digest, batch_id, *, compact_staging=T
         db.execute("INSERT OR IGNORE INTO batch_inputs VALUES(?,?)", (batch_id, asset))
         for request in store.db.execute("SELECT * FROM capture_requests WHERE asset_id=?", (asset,)):
             db.execute("INSERT OR IGNORE INTO increment_capture_requests VALUES(?,?,?)", tuple(request))
+    if offline_import is not None:
+        contract = dict(
+            schema="ad-offline-bar-import.v1",
+            input_identity=offline_import,
+            trade_dates=days,
+            source="cmes",
+            mutation="append missing keys only",
+        )
+        _insert_batch(db, batch_id, digest, parent.release_id + 1, contract)
+        if store.db.execute("SELECT 1 FROM observations WHERE frequency='1m' LIMIT 1").fetchone():
+            db.execute(
+                "INSERT OR IGNORE INTO series_contracts VALUES(7,?)",
+                (canonical(dict(source="cmes", table="bars_1m", frequency_minutes=1,
+                                price_basis="raw", volume_unit="share", amount_unit="CNY")).decode(),),
+            )
+            selection = db.execute(
+                "SELECT body FROM release_contracts WHERE name='minute_selection'"
+            ).fetchone()
+            selection = json.loads(selection[0]) if selection else {"sources": {}, "canonical_series": []}
+            require(selection["sources"].get("cmes", 7) == 7, "OFFLINE_SERIES",
+                    "Existing CMES minute selection has a different series")
+            selection["sources"]["cmes"] = 7
+            if 7 not in selection["canonical_series"]:
+                selection["canonical_series"].append(7)
+            db.execute("INSERT OR REPLACE INTO release_contracts VALUES('minute_selection',?)",
+                       (canonical(selection).decode(),))
+        db.commit()
+        return db, path, contract, {}
     gaps, gap_rows = gap_summary(store)
     for gap_row in gap_rows:
         db.execute("INSERT OR REPLACE INTO increment_day_gaps VALUES(?,?,?,?,?,?)", gap_row)
@@ -402,12 +434,14 @@ def metadata(store, parent, writer, days, digest, batch_id, *, compact_staging=T
         "INSERT OR REPLACE INTO release_contracts VALUES('free_daily_increment',?)",
         (canonical(contract).decode(),),
     )
+    if store.config.get("benchmark_securities"):
+        contract["source_priority"] = list(dict.fromkeys([*contract["source_priority"], "tencent"]))
     daily_contract = json.loads(
         db.execute("SELECT body FROM series_contracts WHERE series_id=1").fetchone()[0]
     )
     daily_contract.update(
         source="release_pinned_selection",
-        sources=["cmes", *store.config["daily_sources"]],
+        sources=contract["source_priority"],
         source_transition="after each baseline security's observed daily end only",
         source_mapping_contract="free_daily_increment",
     )
@@ -442,6 +476,19 @@ def metadata(store, parent, writer, days, digest, batch_id, *, compact_staging=T
     selection["sources"]["sina"] = 6
     if 6 not in selection["canonical_series"]:
         selection["canonical_series"].append(6)
+    if store.db.execute("SELECT 1 FROM observations WHERE source=? AND frequency='1m' LIMIT 1",
+                        (EASTMONEY_MINUTE,)).fetchone():
+        db.execute(
+            "INSERT OR IGNORE INTO series_contracts VALUES(?,?)",
+            (EASTMONEY_SERIES, canonical(dict(
+                source=EASTMONEY_MINUTE, table="bars_1m", frequency_minutes=1,
+                price_basis="raw", volume_unit="share", amount_unit="CNY",
+                label_role="unknown", timezone="Asia/Shanghai", whole_day_fallback=True,
+            )).decode()),
+        )
+        selection["sources"][EASTMONEY_MINUTE] = EASTMONEY_SERIES
+        if EASTMONEY_SERIES not in selection["canonical_series"]:
+            selection["canonical_series"].append(EASTMONEY_SERIES)
     db.execute(
         "INSERT OR REPLACE INTO release_contracts VALUES('minute_selection',?)",
         (canonical(selection).decode(),),
@@ -574,20 +621,15 @@ def build_candidate(root, day, output):
                         accepted = _select_day_rows(raw, frequency, priority, counts)
                         if not accepted:
                             continue
-                        series = 1 if frequency == "1d" else (7 if accepted[0]["source"] == "cmes" else 6)
+                        series = _series_for(frequency, accepted[0]["source"])
                         existing_series = parent_present["series_by_key"].get(
                             (table, instrument_id, day), set()
                         )
-                        supersede_partial_sina = (
-                            table == "bars_1m"
-                            and series == 7
-                            and existing_series == {6}
-                            and (instrument_id, day) in parent_present["partial_1m"]
-                            and len(accepted) > parent_present["partial_1m"][(instrument_id, day)]
-                        )
-                        if supersede_partial_sina:
+                        replace_partial = _replace_partial_minute(
+                            parent_present, instrument_id, day, series, existing_series, accepted)
+                        if replace_partial and series == 7:
                             evict_days.add(("bars_1m", 6, instrument_id, day))
-                        elif existing_series and series not in existing_series:
+                        elif existing_series and series not in existing_series and not replace_partial:
                             counts["resolved_unused"] += len(accepted)
                             continue
                         c.register("incoming_rows", pd.DataFrame(accepted))
@@ -658,7 +700,7 @@ def build_candidate(root, day, output):
                             continue
                         use_scoped = (
                             writer.categorized
-                            or supersede_partial_sina
+                            or replace_partial
                             or len(old_chunks) > 1
                             or any("scope_start" in ch for ch in old_chunks)
                         )
@@ -778,30 +820,62 @@ def _norm_bar_key(frequency, label_val):
     return datetime.fromisoformat(str(label_val)).astimezone(timezone.utc).isoformat()
 
 
+def _series_for(frequency, source):
+    return 1 if frequency == "1d" else {"cmes": 7, EASTMONEY_MINUTE: EASTMONEY_SERIES}.get(source, 6)
+
+
+@lru_cache(maxsize=32)
+def _regular_minute_labels(day):
+    return frozenset(session_labels(day))
+
+
+def _regular_minute_count(rows, day):
+    from zoneinfo import ZoneInfo
+
+    zone = ZoneInfo("Asia/Shanghai")
+    labels = set()
+    for row in rows:
+        if row["label_at"]:
+            local = datetime.fromisoformat(str(row["label_at"])).astimezone(zone)
+            labels.add(local.strftime("%Y-%m-%d %H:%M:%S"))
+    return len(labels & _regular_minute_labels(day))
+
+
+def _replace_partial_minute(observed, instrument, day, series, existing, rows):
+    """Permit a second provider only on an incomplete Sina day."""
+    present = observed["partial_1m"].get((instrument, day))
+    if series not in {7, EASTMONEY_SERIES} or existing != {6} or present is None:
+        return False
+    incoming = _regular_minute_count(rows, day)
+    return incoming > present if series == 7 else incoming == 240
+
+
 def _select_day_rows(raw, frequency, priority, counts):
     if frequency == "1m":
         by_source = {}
         for row in raw:
-            by_source.setdefault(row["source"], []).append(row)
-        ordered_sources = sorted(
-            by_source,
-            key=lambda s: (0 if s == "cmes" else 1, priority.get(s, 99), s),
-        )
-        if not ordered_sources:
+            key = _norm_bar_key("1m", row["label_at"])
+            by_source.setdefault(row["source"], {}).setdefault(key, []).append(row)
+        if not by_source:
             return []
-        chosen_source = ordered_sources[0]
-        for other_source in ordered_sources[1:]:
-            counts["resolved_unused"] += len(by_source[other_source])
-        by_label = {}
-        for row in by_source[chosen_source]:
-            by_label.setdefault(_norm_bar_key("1m", row["label_at"]), []).append(row)
-        accepted = []
-        for versions in by_label.values():
-            if len(versions) != 1:
-                counts["quarantined"] += len(versions)
-                continue
-            accepted.append(versions[0])
-        return accepted
+        valid = {
+            source: [rows[0] for rows in labels.values() if len(rows) == 1]
+            for source, labels in by_source.items()
+        }
+        def rank(source):
+            rows = valid[source]
+            complete = len(rows) >= 240 and _regular_minute_count(rows, rows[0]["trade_date"]) == 240
+            return (not complete, {"cmes": 0, "sina": 1, EASTMONEY_MINUTE: 2}.get(source, 3),
+                    priority.get(source, 99), source)
+        candidates = sorted(by_source, key=rank)
+        chosen_source = candidates[0]
+        if chosen_source == EASTMONEY_MINUTE and rank(chosen_source)[0]:
+            counts["quarantined"] += sum(len(rows) for rows in by_source[chosen_source].values())
+            return []
+        for other_source in candidates[1:]:
+            counts["resolved_unused"] += sum(len(rows) for rows in by_source[other_source].values())
+        counts["quarantined"] += sum(len(rows) for rows in by_source[chosen_source].values() if len(rows) != 1)
+        return valid[chosen_source]
 
     by_label = {}
     for row in raw:
@@ -989,6 +1063,8 @@ def publish_increment(
     free_reserve_bytes=None,
     budget_bytes=None,
     if_mounted=False,
+    expected_parent_sha256=None,
+    offline_import=None,
 ):
     """Publish collected daily/minute increments directly onto a categorized or standard MarketRelease."""
     store = IncrementStore(root)
@@ -1022,15 +1098,31 @@ def publish_increment(
         ) as writer:
             parent = MarketRelease(target)
             require(
+                not parent.manifest.get("daily_metadata_delta"),
+                "INCREMENT_DAILY_DELTA",
+                "This publisher cannot merge the active legacy daily metadata delta; retain the current publisher",
+            )
+            if offline_import is not None and offline_import in parent.manifest.get("offline_bar_imports", {}):
+                return dict(parent.receipt(), unchanged=True, already_applied=True, added_rows=0)
+            require(
+                expected_parent_sha256 is None or parent.sha256 == expected_parent_sha256,
+                "MARKET_PARENT_CHANGED",
+                "Formal release advanced; preview the offline input again",
+            )
+            require(
                 bool(parent.manifest.get("cmes")),
                 "INCREMENT_BASE",
                 "Target release must explicitly identify CMES baseline",
             )
             store.seed([])
-            published_map = dict(parent.manifest.get("free_daily_updates", {}))
+            published_map = (dict(parent.manifest.get("free_daily_updates", {}))
+                             if offline_import is None else {})
             if days is None:
                 candidate_days = [
-                    r[0] for r in store.db.execute("SELECT DISTINCT day FROM scopes ORDER BY day")
+                    r[0] for r in store.db.execute(
+                        "SELECT day FROM scopes UNION SELECT day FROM coverage "
+                        "WHERE kind='benchmark' AND state IN ('complete','baseline_covered') ORDER BY day"
+                    )
                 ]
             else:
                 candidate_days = sorted(set(days))
@@ -1071,6 +1163,7 @@ def publish_increment(
                 batch_digest,
                 batch_id,
                 compact_staging=compact_staging_metadata,
+                offline_import=offline_import,
             )
             try:
                 observed = release_observed_dates(
@@ -1112,10 +1205,16 @@ def publish_increment(
                     for frequency, security, day in groups:
                         table = "bars_1d" if frequency == "1d" else "bars_1m"
                         instrument_id = int(ids[security])
+                        observation_query = (
+                            "SELECT o.*, s.member AS offline_member FROM observations o "
+                            "JOIN offline_source_rows s ON s.row_id=o.rowid"
+                            if offline_import is not None else "SELECT * FROM observations"
+                        )
                         raw = [
                             dict(r)
                             for r in store.db.execute(
-                                "SELECT * FROM observations WHERE frequency=? AND security=? AND trade_date=? ORDER BY source,label_at,row_hash",
+                                observation_query
+                                + " WHERE frequency=? AND security=? AND trade_date=? ORDER BY source,label_at,row_hash",
                                 (frequency, security, day),
                             )
                         ]
@@ -1123,25 +1222,16 @@ def publish_increment(
                         day_accepted = _select_day_rows(raw, frequency, priority, counts)
                         if not day_accepted:
                             continue
-                        series = (
-                            1
-                            if frequency == "1d"
-                            else (7 if day_accepted[0]["source"] == "cmes" else 6)
-                        )
+                        series = _series_for(frequency, day_accepted[0]["source"])
                         existing_series = observed["series_by_key"].get(
                             (table, instrument_id, day), set()
                         )
-                        supersede_partial_sina = (
-                            table == "bars_1m"
-                            and series == 7
-                            and existing_series == {6}
-                            and (instrument_id, day) in observed["partial_1m"]
-                            and len(day_accepted) > observed["partial_1m"][(instrument_id, day)]
-                        )
-                        if supersede_partial_sina:
+                        replace_partial = offline_import is None and _replace_partial_minute(
+                            observed, instrument_id, day, series, existing_series, day_accepted)
+                        if replace_partial and series == 7:
                             evict_days.add(("bars_1m", 6, instrument_id, day))
-                        elif existing_series and series not in existing_series:
-                            # Another canonical series (e.g. CMES series 7) already owns this (security, day).
+                        elif existing_series and series not in existing_series and not replace_partial:
+                            # Never mix providers inside a published security/day.
                             counts["resolved_unused"] += len(day_accepted)
                             continue
                         if series in existing_series:
@@ -1220,12 +1310,16 @@ def publish_increment(
                                     + casts
                                     + ",preclose::VARCHAR AS preclose,batch_id::INTEGER AS batch_id,"
                                     '"source"::VARCHAR AS "source",asset_id::VARCHAR AS source_asset_id,'
-                                    "NULL::VARCHAR AS source_member,source_row::BIGINT AS source_row,"
+                                    + ("offline_member::VARCHAR AS source_member," if offline_import is not None
+                                       else "NULL::VARCHAR AS source_member,")
+                                    + "source_row::BIGINT AS source_row,"
                                     "asset_id::VARCHAR AS response_id,observed_at::VARCHAR AS observed_at,"
                                     "NULL::VARCHAR AS historical_available_at,"
                                     "tradestatus::VARCHAR AS tradestatus,is_st::VARCHAR AS is_st,"
-                                    "row_hash::VARCHAR AS row_hash,row_hash::VARCHAR AS source_locator_hash,"
-                                    "source_symbol::VARCHAR AS source_symbol FROM shard_rows"
+                                    "row_hash::VARCHAR AS row_hash,"
+                                    + ("sha256(concat_ws('|',asset_id,offline_member,source_row::VARCHAR))"
+                                       if offline_import is not None else "row_hash::VARCHAR")
+                                    + " AS source_locator_hash,source_symbol::VARCHAR AS source_symbol FROM shard_rows"
                                 )
                                 c.unregister("shard_rows")
                                 query = (
@@ -1301,7 +1395,10 @@ def publish_increment(
                 free_daily_contract=contract,
                 free_daily_gap_summary=gaps,
                 free_input_accounting_scope="normalized incremental observations; raw input dispositions retained per security/day in increment_coverage",
-                free_daily_coverage={d: store.report(d) for d in pending_days},
+                free_daily_coverage={
+                    **parent.manifest.get("free_daily_coverage", {}),
+                    **{d: store.report(d) for d in pending_days},
+                },
                 bar_update=dict(
                     operation="append",
                     published_days=pending_days,
@@ -1312,6 +1409,21 @@ def publish_increment(
                     written_bytes=sum(written_objects.values()),
                 ),
             )
+            if offline_import is not None:
+                for key in (
+                    "free_daily_updates", "free_daily_contract", "free_daily_gap_summary",
+                    "free_input_accounting_scope", "free_daily_coverage", "bar_update",
+                ):
+                    if key in parent.manifest:
+                        manifest[key] = parent.manifest[key]
+                    else:
+                        manifest.pop(key, None)
+                manifest["input_dispositions"].pop("free_update_" + batch_digest)
+                manifest["input_dispositions"]["offline_" + batch_digest] = dict(counts)
+                manifest["offline_bar_imports"] = {
+                    **parent.manifest.get("offline_bar_imports", {}),
+                    offline_import: dict(trade_dates=pending_days, added_rows=counts["adopted"]),
+                }
             writer.publish(
                 manifest,
                 expected_parent=parent.release_id,

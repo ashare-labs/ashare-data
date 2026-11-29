@@ -191,7 +191,11 @@ def due_plan(store, now=None, *, fetch_calendar=True):
     ]
     cmes_probe = _build_cmes_raw_probe(store, {d[:4] for d in candidate_days})
     ids = dict(store.db.execute("SELECT security,instrument_id FROM instruments"))
-    days, unknown = [], []
+    from ashare_data.market.benchmarks import missing_jobs
+    from ashare_data.market.daily_increment import _minute_retry_days
+
+    recent_minute_days = set(_minute_retry_days(store, latest.isoformat()))
+    days, unknown, benchmark_days = [], [], []
     for day in candidate_days:
         known = store.db.execute("SELECT is_open FROM calendar WHERE day=?", (day,)).fetchone()
         if known is None:
@@ -199,6 +203,8 @@ def due_plan(store, now=None, *, fetch_calendar=True):
             continue
         if not known[0]:
             continue
+        if missing_jobs(store, day, observed, ids=ids):
+            benchmark_days.append(day)
         scopes = store.db.execute("SELECT count(*) FROM scopes WHERE day=?", (day,)).fetchone()[0]
         if not scopes:
             if release is None or _baseline_day_has_gap(
@@ -222,17 +228,18 @@ def due_plan(store, now=None, *, fetch_calendar=True):
                 days.append(day)
                 continue
         cov_rows = store.db.execute(
-            "SELECT security, kind, state FROM coverage WHERE day=?", (day,)
+            "SELECT security, kind, state FROM coverage WHERE day=? AND kind!='benchmark'", (day,)
         ).fetchall()
-        states = [r[2] for r in cov_rows]
-        jobs = [r[0] for r in store.db.execute("SELECT state FROM jobs WHERE day=?", (day,))]
-        # A captured partial rolling window cannot be repaired by redownloading the same window hourly.
-        # Failed transports, not-yet-available sessions, and new/modified CMES raw supplements remain eligible.
+        jobs = [r[0] for r in store.db.execute("SELECT state FROM jobs WHERE day=? AND kind!='benchmark'", (day,))]
+        # Prioritize retryable minute gaps while they may still exist in a rolling source.
         retryable = {"not_yet_available", "source_unavailable"}
+        minute_retryable = retryable | {"partial", "quality_gap", "empty_unknown"}
         if (
             len(jobs) != scopes * 3
             or any(s not in {"done", "not_applicable"} for s in jobs)
-            or any(s in retryable for s in states)
+            or any(kind in {"daily", "factor"} and state in retryable
+                   or kind == "minute" and day in recent_minute_days and state in minute_retryable
+                   for _, kind, state in cov_rows)
         ):
             days.append(day)
             continue
@@ -262,6 +269,7 @@ def due_plan(store, now=None, *, fetch_calendar=True):
     ]
     return dict(
         days=days,
+        benchmark_days=benchmark_days,
         priority="oldest_first_before_rolling_window_expires",
         calendar_unknown=unknown,
         before_source_ready_time=now.strftime("%H:%M") < store.config["ready_time"],

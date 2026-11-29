@@ -1,12 +1,13 @@
 """Single-run all-market increments, gap reporting, and formal MarketRelease ingestion."""
 
 import argparse
-from datetime import datetime
+from datetime import datetime, timezone
 import json
 from pathlib import Path
 import plistlib
 import sys
 
+from ashare_data.market.benchmarks import BENCHMARKS, DEFAULT_BENCHMARKS
 from ashare_data.market.increment import DEFAULT_MINUTE_WINDOW, minute_window
 from ashare_data.storage.daily_increment import IncrementStore, initialize, rebind_config
 
@@ -34,12 +35,13 @@ def parser():
         choices=["baostock", "sohu"],
         default=["baostock", "sohu"],
     )
+    init.add_argument("--benchmarks", nargs="*", choices=BENCHMARKS, default=DEFAULT_BENCHMARKS)
     run = sub.add_parser("run", help="Run once; repeat the same command to recover")
     run.add_argument("--root", required=True)
     when = run.add_mutually_exclusive_group(required=True)
     when.add_argument("--date")
     when.add_argument("--due", action="store_true")
-    run.add_argument("--phase", choices=["all", "prepare", "minute", "close"], default="all")
+    run.add_argument("--phase", choices=["all", "prepare", "minute", "close", "benchmark"], default="all")
     run.add_argument("--max-minute-jobs", type=int)
     run.add_argument("--retry-sources", action="store_true")
     run.add_argument("--publish", action="store_true", help="Publish completed days to MarketRelease")
@@ -49,6 +51,7 @@ def parser():
         help="Publish if target MarketRelease volume is mounted, otherwise stage locally",
     )
     run.add_argument("--release-root")
+    run.add_argument("--run-report", type=Path, help="Write an atomic last-run state file")
     status = sub.add_parser("status")
     status.add_argument("--root", required=True)
     status.add_argument("--date", required=True)
@@ -85,6 +88,7 @@ def parser():
     cfg_cmd.add_argument("--budget-gib", type=float)
     cfg_cmd.add_argument("--reserve-gib", type=float)
     cfg_cmd.add_argument("--ready-time")
+    cfg_cmd.add_argument("--benchmarks", nargs="*", choices=BENCHMARKS)
     return p
 
 
@@ -126,6 +130,7 @@ def main(argv=None):
             ready_time=args.ready_time,
             timezone="Asia/Shanghai",
             daily_sources=args.daily_sources,
+            benchmark_securities=list(dict.fromkeys(args.benchmarks)),
             retry_window_days=args.retry_window_days,
             minute_workers=2,
         )
@@ -215,6 +220,8 @@ def main(argv=None):
         if args.ready_time is not None:
             datetime.strptime(args.ready_time, "%H:%M")
             updates["ready_time"] = args.ready_time
+        if args.benchmarks is not None:
+            updates["benchmark_securities"] = list(dict.fromkeys(args.benchmarks))
         updated = rebind_config(args.root, updates)
         print(
             json.dumps(
@@ -223,87 +230,125 @@ def main(argv=None):
             )
         )
     else:
-        from ashare_data.market.daily_increment import run, supplement_cmes_raw
-        from ashare_data.storage.increment_release import publish_increment
+        return _recorded_run(args)
+    return 0
 
-        days = [args.date]
-        capture_day = None
-        if args.due:
-            from ashare_data.market.increment_schedule import due_plan
 
-            store = IncrementStore(args.root)
-            try:
-                with store.writer():
-                    plan = due_plan(store)
-                    recoverable_days = [
-                        r[0]
-                        for r in store.db.execute(
-                            "SELECT DISTINCT day FROM coverage WHERE kind IN ('daily','minute') "
-                            "AND state IN ('partial','window_expired','empty_unknown','source_unavailable','not_yet_available','quality_gap') "
-                            "ORDER BY day"
-                        )
-                    ]
-                    if recoverable_days and store.config.get("cmes_raw_root"):
-                        supplement_cmes_raw(store, recoverable_days)
-                print(json.dumps({"event": "bounded_catchup_plan", **plan}), flush=True)
-                days = plan["days"]
-                capture_day = plan["latest_ready_day"]
-            finally:
-                store.close()
-        if len(days) > 1 and args.phase == "all":
-            # Prepare daily/factor scopes across all gap days first, then evaluate the
-            # rolling Sina 1m window once from the newest day across all pending gap days.
-            for day in days:
-                result = run(
-                    args.root,
-                    day,
-                    phase="prepare",
-                    retry_sources=args.retry_sources,
-                    capture_day=capture_day,
-                )
-                if result["stopped"]:
-                    return 130
-            newest = days[-1]
-            older = days[:-1]
+def _recorded_run(args):
+    from ashare_data.storage.market_release import atomic_write, canonical
+
+    receipt = {"actual_run_at": datetime.now(timezone.utc).isoformat(), "status": "running"}
+    if args.run_report:
+        atomic_write(args.run_report, canonical(receipt))
+    try:
+        code = _run(args, receipt)
+        receipt["status"] = "interrupted" if code == 130 else "deferred" if receipt.get("deferred") else "succeeded"
+        return code
+    except BaseException as error:
+        receipt.update(status="failed", error_code=getattr(error, "code", type(error).__name__))
+        raise
+    finally:
+        if args.run_report:
+            receipt["completed_at"] = datetime.now(timezone.utc).isoformat()
+            atomic_write(args.run_report, canonical(receipt))
+
+
+def _run(args, receipt):
+    from ashare_data.market.daily_increment import run, supplement_cmes_raw
+    from ashare_data.storage.increment_release import publish_increment
+
+    days = [args.date]
+    capture_day = None
+    benchmark_only = []
+    if args.due:
+        from ashare_data.market.increment_schedule import due_plan
+
+        store = IncrementStore(args.root)
+        try:
+            with store.writer():
+                plan = due_plan(store)
+                recoverable_days = [
+                    r[0]
+                    for r in store.db.execute(
+                        "SELECT DISTINCT day FROM coverage WHERE kind IN ('daily','minute') "
+                        "AND state IN ('partial','window_expired','empty_unknown','source_unavailable','not_yet_available','quality_gap') "
+                        "ORDER BY day"
+                    )
+                ]
+                if recoverable_days and store.config.get("cmes_raw_root"):
+                    supplement_cmes_raw(store, recoverable_days)
+            print(json.dumps({"event": "bounded_catchup_plan", **plan}), flush=True)
+            days = plan["days"]
+            if args.phase == "benchmark":
+                days = plan["benchmark_days"]
+            elif args.phase in {"all", "prepare"}:
+                benchmark_only = sorted(set(plan["benchmark_days"]) - set(days))
+            capture_day = plan["latest_ready_day"]
+        finally:
+            store.close()
+    receipt["planned_days"] = sorted(set(days) | set(benchmark_only))
+    for day in benchmark_only:
+        result = run(
+            args.root, day, phase="benchmark", capture_day=capture_day,
+            retry_sources=args.retry_sources,
+        )
+        if result["stopped"]:
+            return 130
+    if len(days) > 1 and args.phase == "all":
+        # Prepare daily/factor scopes across all gap days first, then evaluate the
+        # rolling Sina 1m window once from the newest day across all pending gap days.
+        for day in days:
             result = run(
                 args.root,
-                newest,
+                day,
+                phase="prepare",
+                retry_sources=args.retry_sources,
+                capture_day=capture_day,
+            )
+            if result["stopped"]:
+                return 130
+        newest = days[-1]
+        older = days[:-1]
+        result = run(
+            args.root,
+            newest,
+            phase="minute",
+            max_minute_jobs=args.max_minute_jobs,
+            retry_sources=args.retry_sources,
+            capture_day=capture_day,
+            also_minute_days=older,
+        )
+        if result["stopped"]:
+            return 130
+        for day in older:
+            result = run(
+                args.root,
+                day,
                 phase="minute",
                 max_minute_jobs=args.max_minute_jobs,
                 retry_sources=args.retry_sources,
                 capture_day=capture_day,
-                also_minute_days=older,
             )
             if result["stopped"]:
                 return 130
-            for day in older:
-                result = run(
-                    args.root,
-                    day,
-                    phase="minute",
-                    max_minute_jobs=args.max_minute_jobs,
-                    retry_sources=args.retry_sources,
-                    capture_day=capture_day,
-                )
-                if result["stopped"]:
-                    return 130
-        else:
-            for day in days:
-                result = run(
-                    args.root,
-                    day,
-                    phase=args.phase,
-                    max_minute_jobs=args.max_minute_jobs,
-                    retry_sources=args.retry_sources,
-                    capture_day=capture_day,
-                )
-                if result["stopped"]:
-                    return 130
-        if args.publish or args.publish_if_mounted:
-            pub = publish_increment(
+    else:
+        for day in days:
+            result = run(
                 args.root,
-                release_root=args.release_root,
-                if_mounted=args.publish_if_mounted,
+                day,
+                phase=args.phase,
+                max_minute_jobs=args.max_minute_jobs,
+                retry_sources=args.retry_sources,
+                capture_day=capture_day,
             )
-            print(json.dumps({"event": "increment_publish", **pub}, ensure_ascii=False), flush=True)
+            if result["stopped"]:
+                return 130
+    if args.publish or args.publish_if_mounted:
+        pub = publish_increment(
+            args.root,
+            release_root=args.release_root,
+            if_mounted=args.publish_if_mounted,
+        )
+        receipt.update({k: pub[k] for k in ("release_id", "manifest_sha256", "published_days", "deferred") if k in pub})
+        print(json.dumps({"event": "increment_publish", **pub}, ensure_ascii=False), flush=True)
     return 0

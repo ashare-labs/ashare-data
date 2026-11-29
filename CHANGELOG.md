@@ -2,6 +2,13 @@
 
 当前版本：**0.10.0.dev100**（以 [`pyproject.toml`](pyproject.toml) 为准）。
 
+## 0.10.0.dev101
+
+- Publish selected benchmark index prices alongside equity prices and report formal collection watermarks.
+- Keep verified as-of company facts and index/industry membership in the formal release chain.
+- Retain post-close minute captures, retry live gaps, and use complete alternate-source days without stitching.
+- Preview and publish offline bar gaps; export bounded and relocatable development data from a pinned release.
+
 ## 0.10.0.dev100
 
 - 增加消费端紧凑元数据副本与 CMES 执行事实投影，在数据源构造阶段执行正式消费端旧采集器策略拦截。

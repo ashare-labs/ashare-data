@@ -19,8 +19,10 @@ from urllib.parse import parse_qs, urlsplit
 
 from ashare_data.market.increment import normalize_values, sohu_capture
 from ashare_data.providers.cmes import native_security
+from ashare_data.providers import eastmoney_minute
 from ashare_data.providers.daily_sources import assess_minutes, equity_security
 from ashare_data.storage.daily_increment import IncrementStore
+from ashare_data.storage.increment_release import _select_day_rows, _series_for
 from ashare_data.storage.market_release import FIELDS, MarketRelease, atomic_write, canonical, connection
 
 
@@ -33,9 +35,10 @@ def verify_candidate(store, day, release):
     """Compare persisted candidate keys and exact values to normalized observations."""
     securities = dict(store.db.execute("SELECT instrument_id,security FROM instruments"))
     checked = 0
+    observed = set()
     with closing(connection(memory="512MB", threads=1)) as db:
         for item in release.files:
-            if item["series_id"] not in (1, 6, 7) or not item["first_date"] <= day <= item["last_date"]:
+            if item["series_id"] not in (1, 6, 7, eastmoney_minute.SERIES) or not item["first_date"] <= day <= item["last_date"]:
                 continue
             if day < item.get("scope_start", item["first_date"]) or day > item.get("scope_end", item["last_date"]):
                 continue
@@ -51,8 +54,10 @@ def verify_candidate(store, day, release):
                 label = row["label_at"]
                 label = datetime.fromisoformat(label).astimezone(timezone.utc) if label else None
                 return row["source"], label, values(dict(row))
-            expected = {key(r) for r in original}
-            sources = "('baostock','sohu','sina','cmes')" if any(r["source"] == "cmes" for r in original) else "('baostock','sohu','sina')"
+            expected = {key(r) for r in original if _series_for(frequency, r["source"]) == item["series_id"]}
+            sources = "('baostock','sohu','sina','cmes','eastmoney_trends','tencent')" if any(
+                r["source"] == "cmes" for r in original
+            ) else "('baostock','sohu','sina','eastmoney_trends','tencent')"
             rows = db.execute("SELECT source,label_at," + ",".join(FIELDS) +
                               " FROM read_parquet(?) WHERE instrument_id=? AND series_id=? AND trade_date=? AND source IN " + sources,
                               [str(release.verify(item)), item["instrument_id"], item["series_id"], day]).fetchall()
@@ -60,9 +65,16 @@ def verify_candidate(store, day, release):
             assert len(actual) == len(rows), (security, "duplicate candidate keys/values")
             assert expected == actual, (security, frequency, "candidate key/value differs")
             checked += len(actual)
-    total = store.db.execute("SELECT count(*) FROM observations WHERE trade_date=?", (day,)).fetchone()[0]
-    # This single-day acceptance expects every normalized row to be admitted; conflicts must be explicit.
-    assert checked == total, (checked, total, "candidate does not account for every normalized observation")
+            observed.add((security, frequency, item["series_id"]))
+    priority = {source: n for n, source in enumerate(["cmes", *store.config["daily_sources"]])}
+    groups = store.db.execute("SELECT DISTINCT security,frequency FROM observations WHERE trade_date=?", (day,)).fetchall()
+    for security, frequency in groups:
+        raw = store.db.execute("SELECT * FROM observations WHERE trade_date=? AND security=? AND frequency=?",
+                               (day, security, frequency)).fetchall()
+        chosen = _select_day_rows(raw, frequency, priority, Counter())
+        if chosen:
+            series = _series_for(frequency, chosen[0]["source"])
+            assert (security, frequency, series) in observed, "candidate missing selected observations"
     return checked
 
 
@@ -85,14 +97,25 @@ def verify(root, day, candidate=None):
                 assert hashlib.sha256(raw).hexdigest() == asset, "raw capture changed"
                 contexts = [json.loads(r[0]) for r in store.db.execute("SELECT body FROM capture_requests WHERE asset_id=?", (asset,))]
                 return receipt, raw, contexts
+            def minute_raw(source, security, raw, contexts, body):
+                if source == eastmoney_minute.SOURCE:
+                    market, code = eastmoney_minute.symbol(security)
+                    assert any(parse_qs(urlsplit(r.get("url", "")).query).get("secid") == [f"{market}.{code}"]
+                               for r in contexts), "Eastmoney minute request identity missing"
+                    return eastmoney_minute.assess(raw, security, day)
+                symbol = native_security(security).replace(".", "").lower()
+                assert any(parse_qs(urlsplit(r.get("url", "")).query).get("symbol") == [symbol]
+                           for r in contexts), "minute request identity missing"
+                return assess_minutes(raw, day, store.config["minute_window"], trade_status=body.get("trade_status"))
             @lru_cache(maxsize=2)
             def bao_rows(asset):
                 return json.loads(capture(asset)[1])["rows"]
-            coverage = store.db.execute("SELECT * FROM coverage WHERE day=? AND kind IN ('daily','minute') ORDER BY kind,security", (day,)).fetchall()
+            verified_minute_keys = set()
+            coverage = store.db.execute("SELECT * FROM coverage WHERE day=? AND kind IN ('daily','minute','benchmark') ORDER BY kind,security", (day,)).fetchall()
             for number, entry in enumerate(coverage, 1):
                 body = json.loads(entry["body"])
                 asset = body.get("source_asset_id")
-                frequency = "1d" if entry["kind"] == "daily" else "1m"
+                frequency = "1m" if entry["kind"] == "minute" else "1d"
                 if not asset:
                     counts["unavailable_or_no_capture"] += 1
                     continue
@@ -103,14 +126,12 @@ def verify(root, day, candidate=None):
                 receipt, raw, contexts = retained
                 counts["verified_captures"] += 1
                 if frequency == "1m":
-                    symbol = native_security(entry["security"]).replace(".", "").lower()
-                    assert any(parse_qs(urlsplit(r.get("url", "")).query).get("symbol") == [symbol] for r in contexts), "minute request identity missing"
-                    parsed, summary = assess_minutes(raw, day, store.config["minute_window"], trade_status=body.get("trade_status"))
+                    source = body.get("source", "sina")
+                    parsed, summary = minute_raw(source, entry["security"], raw, contexts, body)
                     for key in ("input_rows", "adopted", "equal_duplicate", "resolved_unused", "quarantined", "format_rejected"):
                         dispositions[key] += summary[key]
                         assert summary[key] == body[key], (entry["security"], key, "input accounting differs")
                     expected = {(str(r["label_at"]), values(r)) for r in parsed if r["disposition"] == "adopted"}
-                    source = "sina"
                     patterns[json.dumps(dict(observed=summary["observed_count"], missing=summary["missing_regular_labels"],
                                              only_closing_auction=summary["missing_labels"] == [day + " 14:58:00", day + " 14:59:00"]), sort_keys=True)] += 1
                 elif body.get("source") == "sohu":
@@ -132,6 +153,19 @@ def verify(root, day, candidate=None):
                                                              for k in ("open", "high", "low", "close", "volume", "amount")}))) for r in parsed}
                     source = "sohu"
                     counts["daily_native_rows"] += len(native)
+                elif entry["kind"] == "benchmark" and body.get("source") == "tencent":
+                    from ashare_data.market.benchmarks import BENCHMARKS
+                    symbol = BENCHMARKS[entry["security"]][1]
+                    assert any(params and params[0].split(",")[:4] == [symbol, "day", day, day]
+                               for params in (parse_qs(urlsplit(r.get("url", "")).query).get("param")
+                                              for r in contexts)), "benchmark request identity missing"
+                    native = json.loads(raw)["data"][symbol].get("day", [])
+                    parsed = [r for r in native if r[0] == day]
+                    assert len(parsed) <= 1
+                    expected = {("", values(normalize_values(dict(zip(
+                        ("open", "close", "high", "low"), r[1:5], strict=True,
+                    ))))) for r in parsed}
+                    source = "tencent"
                 elif body.get("source") == "baostock":
                     parsed = [r for r in bao_rows(asset) if equity_security(r.get("code")) == entry["security"] and r.get("date") == day]
                     expected = {("", values(normalize_values(r))) for r in parsed}
@@ -144,6 +178,8 @@ def verify(root, day, candidate=None):
                     "SELECT * FROM observations WHERE source=? AND frequency=? AND security=? AND trade_date=?",
                     (source, frequency, entry["security"], day))}
                 assert expected <= actual, (entry["security"], "raw key/value missing or differs")
+                if frequency == "1m":
+                    verified_minute_keys.update((source, entry["security"], label, value) for label, value in expected)
                 counts["verified_key_values"] += len(expected)
                 counts["retained_other_versions"] += len(actual - expected)
                 evidence = body.get("trading_status_evidence")
@@ -161,8 +197,29 @@ def verify(root, day, candidate=None):
                                               "FROM observations WHERE trade_date=? GROUP BY 1,2,3,4,5,6 HAVING n>1)", (day,)).fetchone()[0]
             assert duplicate_keys == 0
             total = store.db.execute("SELECT count(*) FROM observations WHERE trade_date=?", (day,)).fetchone()[0]
-            assert counts["retained_other_versions"] == 0, "additional versions require explicit raw reconciliation"
-            assert counts["verified_key_values"] == total, "normalized rows missing from raw reconciliation"
+            # Independently reconcile staged minute versions, including a prior
+            # partial source preserved when coverage now points at the backup.
+            by_asset = {}
+            for row in store.db.execute("SELECT * FROM observations WHERE trade_date=? AND frequency='1m'", (day,)):
+                by_asset.setdefault((row["source"], row["security"], row["asset_id"]), []).append(row)
+            previous_verified = 0
+            for (source, security, asset), staged in by_asset.items():
+                if source not in {"sina", eastmoney_minute.SOURCE}:
+                    continue
+                _, raw, contexts = capture(asset)
+                parsed, _ = minute_raw(source, security, raw, contexts, {})
+                actual = {r["source_row"]: r for r in parsed if r["disposition"] == "adopted"}
+                for row in staged:
+                    value = actual[row["source_row"]]
+                    assert (str(value["label_at"]), values(value)) == (
+                        row["label_at"], values(dict(row))), "raw key/value missing or differs"
+                previous_verified += sum(
+                    (source, security, row["label_at"], values(dict(row))) not in verified_minute_keys
+                    for row in staged
+                )
+            if counts["retained_other_versions"] > previous_verified:
+                raise AssertionError("additional versions require explicit raw reconciliation")
+            assert counts["verified_key_values"] + previous_verified == total, "normalized rows missing from raw reconciliation"
             for (body,) in store.db.execute("SELECT body FROM factors WHERE day=?", (day,)):
                 record = json.loads(body)
                 assert bao_rows(record["source_asset_id"])[record["source_row"]] == record["native"], "native factor differs"
@@ -170,7 +227,10 @@ def verify(root, day, candidate=None):
             for rejection in store.db.execute("SELECT * FROM rejections WHERE day=?", (day,)):
                 _, raw, _ = capture(rejection["asset_id"])
                 envelope = json.loads(raw)
-                rows = envelope["rows"] if isinstance(envelope, dict) else envelope
+                if isinstance(envelope, dict) and isinstance(envelope.get("data"), dict) and "trends" in envelope["data"]:
+                    rows = envelope["data"]["trends"]
+                else:
+                    rows = envelope["rows"] if isinstance(envelope, dict) else envelope
                 assert rows[rejection["source_row"]] == json.loads(rejection["native"]), "quarantined original differs"
                 counts["verified_quarantined_originals"] += 1
             result = dict(day=day, counts=dict(counts), minute_raw_dispositions=dict(dispositions),

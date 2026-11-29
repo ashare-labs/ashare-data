@@ -492,37 +492,54 @@ def supplement_cmes_raw(store, days):
     return summary
 
 
-def prepare_close_scope(store, day, http):
+def prepare_close_scope(store, day, http, base=None):
+    """Capture time-sensitive windows first, even when live membership is down."""
     path = store.root / "runs" / day / "universe.json"
+    members = None
     if path.exists():
         members = json.loads(path.read_bytes())
     else:
-        members = universe(http)
-        atomic_write(path, canonical(members))
-        emit(
-            "universe",
-            securities=len(members["rows"]),
-            venues=dict(
-                Counter(
-                    "BJ" if r["security"].startswith("BJ.") else r["security"][-4:]
-                    for r in members["rows"]
-                )
-            ),
-        )
+        try:
+            members = universe(http)
+        except Exception as error:
+            emit("close_universe_unavailable", day=day, error=str(error))
+        else:
+            atomic_write(path, canonical(members))
+            emit("universe", securities=len(members["rows"]))
     inventory = seed_files(store.config["seed_directory"]) if store.config.get("seed_directory") else []
     store.seed(inventory)
-    from ashare_data.market.increment_schedule import load_base_calendar
-
-    base = load_base_calendar(store)
     selected = _base_equity_members(base)
-    selected.update({r["security"]: r for r in members["rows"]})
-    store.plan(day, list(selected.values()))
-    with store.db:
-        for receipt in members["receipts"]:
-            store.capture(dict(receipt, path=str(http.root / "raw" / (receipt["sha256"] + ".gz"))))
+    if members is None:
+        prior = store.db.execute("SELECT max(day) FROM scopes WHERE day<?", (day,)).fetchone()[0]
+        for row in store.db.execute(
+            "SELECT i.security,i.name FROM scopes s JOIN instruments i USING(security) "
+            "WHERE s.day=? AND s.expected_state!='not_applicable'", (prior,),
+        ):
+            selected[row["security"]] = dict(row, source="prior_membership")
+        retired = {
+            row[0] for row in store.db.execute(
+                "SELECT security FROM instruments WHERE delisted_on IS NOT NULL AND delisted_on<?",
+                (day,),
+            )
+        }
+        selected = {key: value for key, value in selected.items() if key not in retired}
+        if not selected:
+            raise RuntimeError("No live or retained equity universe for postclose collection")
+        store.plan(day, list(selected.values()))
+        with store.db:
+            store.db.execute(
+                "UPDATE scopes SET expected_state='unknown' "
+                "WHERE day=? AND source IN ('prior_membership','base_release_membership')", (day,),
+            )
+        emit("close_provisional_universe", day=day, securities=len(selected))
+    else:
+        selected.update({r["security"]: r for r in members["rows"]})
+        store.plan(day, list(selected.values()))
+        with store.db:
+            for receipt in members["receipts"]:
+                store.capture(dict(receipt, path=str(http.root / "raw" / (receipt["sha256"] + ".gz"))))
     mark_baseline_covered(store, day)
-    supplement_cmes_raw(store, [day])
-
+    # Leave the expensive CMES raw package scan for the evening pass.
 
 def prepare(store, day, http, *, retry_sources=False):
     path = store.root / "runs" / day / "universe.json"
@@ -731,18 +748,44 @@ def collect_sohu(store, day, http, stopped):
             emit("daily_progress", processed=min(start + 20, len(pending)), scheduled=len(pending))
 
 
+def _minute_retry_days(store, anchor):
+    """A request can recover gaps only in the configured recent-session window."""
+    limit = max(1, store.config["minute_window"] // 240)
+    return [r[0] for r in store.db.execute(
+        "SELECT day FROM calendar WHERE is_open=1 AND day<=? ORDER BY day DESC LIMIT ?",
+        (anchor, limit),
+    )]
+
+
+def reopen_minute_gaps(store, day, anchor, *, retry_sources=False):
+    """Keep retrying incomplete windows without downloading healthy scopes again."""
+    from ashare_data.market.increment_schedule import retry_not_ready
+
+    retry_not_ready(store, day)
+    if day not in _minute_retry_days(store, anchor) and day != anchor:
+        return
+    deadline = time.time() - 3600
+    with store.db:
+        for row in store.db.execute(
+            "SELECT c.security,j.completed_at FROM coverage c JOIN jobs j USING(day,security,kind) "
+            "WHERE c.day=? AND c.kind='minute' AND c.state IN "
+            "('partial','quality_gap','empty_unknown','source_unavailable') "
+            "AND j.state IN ('done','failed')", (day,),
+        ).fetchall():
+            completed_at = row["completed_at"]
+            if retry_sources or not completed_at or datetime.fromisoformat(completed_at).timestamp() <= deadline:
+                store.db.execute(
+                    "UPDATE jobs SET state='pending',error='refresh_not_ready' "
+                    "WHERE day=? AND security=? AND kind='minute'", (day, row["security"]),
+                )
+
+
 def collect_minutes(store, day, http, stopped, *, maximum=None, also_days=()):
-    tasks = store.pending(day, "minute")
-    if maximum is not None:
-        tasks = tasks[:maximum]
-    iterator = iter(tasks)
-    completed = 0
+    from ashare_data.providers import eastmoney_minute as fallback
+
     window = store.config["minute_window"]
-    extra_days = [d for d in also_days if d != day]
-    all_target_days = [day, *extra_days]
-    statuses = {}
-    extra_pending = {}
-    for target_day in all_target_days:
+    statuses, retained, groups, prior = {}, {}, {}, {}
+    for target_day in dict.fromkeys([day, *also_days]):
         for security, body in store.db.execute(
             "SELECT security,body FROM coverage WHERE day=? AND kind='daily'", (target_day,)
         ):
@@ -750,83 +793,133 @@ def collect_minutes(store, day, http, stopped, *, maximum=None, also_days=()):
             statuses[(target_day, security)] = value.get("tradestatus") or value.get(
                 "trading_status_evidence", {}
             ).get("tradestatus")
-        if target_day != day:
-            extra_pending[target_day] = {j["security"] for j in store.pending(target_day, "minute")}
-    retained = {}
-    for job in tasks:
-        if job.get("error") != "source_status_recheck":
-            continue
-        previous = store.db.execute("SELECT body FROM coverage WHERE day=? AND security=? AND kind='minute'",
-                                    (day, job["security"])).fetchone()
-        asset = json.loads(previous[0]).get("source_asset_id") if previous else None
-        symbol = native_security(job["security"]).replace(".", "").lower()
-        for (body,) in store.db.execute("SELECT body FROM capture_requests WHERE asset_id=?", (asset,)):
-            receipt = json.loads(body)
-            if parse_qs(urlsplit(receipt.get("url", "")).query).get("symbol") == [symbol] and receipt.get("path"):
-                retained[job["security"]] = receipt
-                break
+        for security, body in store.db.execute(
+            "SELECT security,body FROM coverage WHERE day=? AND kind='minute'", (target_day,)
+        ):
+            prior[(target_day, security)] = json.loads(body)
+        for job in store.pending(target_day, "minute"):
+            security = job["security"]
+            if job.get("error") != "source_status_recheck":
+                groups.setdefault((security, None), []).append(job)
+                continue
+            groups[(security, target_day)] = [job]
+            asset = prior.get((target_day, security), {}).get("source_asset_id")
+            symbol = native_security(security).replace(".", "").lower()
+            for (body,) in store.db.execute("SELECT body FROM capture_requests WHERE asset_id=?", (asset,)):
+                receipt = json.loads(body)
+                if parse_qs(urlsplit(receipt.get("url", "")).query).get("symbol") == [symbol] and receipt.get("path"):
+                    retained[(security, target_day)] = receipt
+                    break
+    tasks = list(groups.items())
+    if maximum is not None:
+        tasks = tasks[:maximum]
+    iterator, completed = iter(tasks), 0
 
-    def fetch(job):
-        security = job["security"]
-        if job.get("error") == "source_status_recheck":
-            receipt = retained.get(security)
+    def fetch(key, jobs):
+        security, status_day = key
+        targets = [j["day"] for j in jobs]
+        attempts, details, receipts = {}, {}, []
+        if status_day is not None:
+            receipt = retained.get(key)
             if receipt is None:
                 raise ValueError("retained minute request missing for status-only recheck")
             body = gzip.decompress(Path(receipt["path"]).read_bytes())
             if hashlib.sha256(body).hexdigest() != receipt["sha256"]:
                 raise ValueError("retained minute capture changed")
-            target_list = [day]
-        else:
-            http.history.refresh = job.get("error") == "refresh_not_ready"
+            rows, cov = assess_minutes(body, status_day, window, trade_status=statuses.get((status_day, security)))
+            return {status_day: (rows, cov, receipt)}, {}, [receipt]
+        refresh = any(j.get("error") == "refresh_not_ready" for j in jobs)
+        # Within one close/catch-up pass, all days for a symbol share both requests.
+        http.history.refresh = refresh
+        try:
             try:
                 body, receipt = fetch_minute(http, security, window)
-            finally:
-                http.history.refresh = False
-            target_list = [day, *(d for d in extra_days if security in extra_pending.get(d, ()))]
-        assessed = {
-            d: assess_minutes(body, d, window, trade_status=statuses.get((d, security)))
-            for d in target_list
-        }
-        return body, receipt, assessed
+                receipts.append(receipt)
+                for d in targets:
+                    rows, cov = assess_minutes(body, d, window, trade_status=statuses.get((d, security)))
+                    cov["source"] = "sina"
+                    attempts[d] = (rows, cov, receipt)
+            except Exception as error:
+                for d in targets:
+                    details[d] = {"sina": str(error)}
+            needed = [
+                d for d in targets
+                if statuses.get((d, security)) != "0"
+                and (d not in attempts or attempts[d][1]["state"] not in {"complete", "suspended"})
+                # Do not hammer the earlier windows on which this source usually lacks OHLC.
+                and d in fallback_eligible
+            ]
+            if needed and store.config.get("minute_eastmoney_fallback", True):
+                try:
+                    body, receipt = fallback.fetch(http, security)
+                    receipts.append(receipt)
+                    for d in needed:
+                        rows, cov = fallback.assess(body, security, d)
+                        details.setdefault(d, {})[fallback.SOURCE] = cov["state"]
+                        if cov["state"] == "complete":
+                            attempts[d] = rows, cov, receipt
+                except Exception as error:
+                    for d in needed:
+                        details.setdefault(d, {})[fallback.SOURCE] = str(error)
+        finally:
+            http.history.refresh = False
+        return attempts, details, receipts
 
-    with ThreadPoolExecutor(max_workers=2) as pool:
+    fallback_eligible = set(_minute_retry_days(store, day)[:fallback.WINDOW]) | {day}
+    workers = store.config.get("minute_workers", 2)
+    with ThreadPoolExecutor(max_workers=workers) as pool:
         active = {}
         while active or not stopped():
-            while len(active) < 2 and not stopped():
-                job = next(iterator, None)
-                if job is None:
+            while len(active) < workers and not stopped():
+                task = next(iterator, None)
+                if task is None:
                     break
-                store.start(day, job["security"], "minute")
-                active[pool.submit(fetch, job)] = job
+                key, jobs = task
+                for job in jobs:
+                    store.start(job["day"], key[0], "minute")
+                active[pool.submit(fetch, key, jobs)] = task
             if not active:
                 break
             done, _ = wait(active, timeout=1, return_when=FIRST_COMPLETED)
             for future in done:
-                job = active.pop(future)
-                security = job["security"]
+                (security, _), jobs = active.pop(future)
                 try:
-                    body, receipt, assessed = future.result()
-                    with store.db:
-                        asset = store.capture(dict(receipt, path=receipt.get("path") or str(http.root / "raw" / (receipt["sha256"] + ".gz"))))
-                        for target_day, (rows, coverage) in assessed.items():
+                    attempted, details, receipts = future.result()
+                except Exception as error:
+                    attempted, details, receipts = {}, {j["day"]: {"sina": str(error)} for j in jobs}, []
+                with store.db:
+                    for receipt in receipts:
+                        store.capture(dict(receipt, path=receipt.get("path") or str(
+                            http.root / "raw" / (receipt["sha256"] + ".gz")
+                        )))
+                    for target_day in (j["day"] for j in jobs):
+                        previous = prior.get((target_day, security))
+                        current = attempted.get(target_day)
+                        if current is None:
+                            coverage = dict(state="source_unavailable", observed_count=0)
+                            if statuses.get((target_day, security)) == "0":
+                                coverage.update(state="suspended", expected_regular_labels=0, missing_regular_labels=0)
+                        else:
+                            rows, coverage, receipt = current
+                            source = coverage.get("source", "sina")
+                            asset = receipt["sha256"]
                             changes = Counter()
                             for row in rows:
                                 if row["disposition"] == "adopted":
-                                    changes.update(store.observe("sina", "1m", security, target_day, row, asset,
+                                    changes.update(store.observe(source, "1m", security, target_day, row, asset,
                                                                  row["source_row"], receipt["received_at"]))
                                 elif row["disposition"] in {"quarantined", "format_rejected"}:
                                     store.rejected(target_day, security, "minute", asset, row)
                             if changes["conflict"]:
                                 coverage["state"] = "quality_gap"
                             coverage.update(source_asset_id=asset, normalization_changes=dict(changes))
-                            store.cover(target_day, security, "minute", coverage)
-                            store.finish(target_day, security, "minute")
-                except Exception as error:
-                    with store.db:
-                        store.cover(day, security, "minute", dict(state="source_unavailable", observed_count=0, reason=str(error)))
-                        store.finish(day, security, "minute", error=str(error))
-                    if isinstance(error, SourceBlocked) or "source cooling down" in str(error):
-                        stopped.blocked = True
+                        if previous and coverage["state"] not in {"complete", "suspended", "window_expired"}:
+                            if previous.get("observed_count", 0) > coverage.get("observed_count", 0):
+                                coverage = dict(previous)
+                        if target_day in details:
+                            coverage["source_attempts"] = details[target_day]
+                        store.cover(target_day, security, "minute", coverage)
+                        store.finish(target_day, security, "minute")
                 completed += 1
                 if completed % 25 == 0 or not active:
                     emit("minute_progress", completed=completed, scheduled=len(tasks), security=security)
@@ -862,13 +955,37 @@ def run(root, day, *, phase="all", max_minute_jobs=None, retry_sources=False, ca
                                  interval=store.config["interval"], timeout=20)
             from ashare_data.market.increment_schedule import retry_not_ready
             if phase == "close":
-                prepare_close_scope(store, day, http)
+                from ashare_data.market.increment_schedule import load_base_calendar
+
+                base = load_base_calendar(store)
+                known = store.db.execute("SELECT is_open FROM calendar WHERE day=?", (day,)).fetchone()
+                if known and not known[0]:
+                    return dict(trade_date=day, stopped=False, skipped="market_closed")
+                prepare_close_scope(store, day, http, base)
+                also_minute_days = _minute_retry_days(store, day)
+            elif phase == "benchmark":
+                from ashare_data.market.benchmarks import collect_benchmarks
+                from ashare_data.market.increment_schedule import load_base_calendar, calendar_from_batches
+
+                if not store.db.execute("SELECT 1 FROM calendar WHERE day=?", (day,)).fetchone():
+                    load_base_calendar(store)
+                if not store.db.execute("SELECT 1 FROM calendar WHERE day=?", (day,)).fetchone():
+                    calendar_from_batches(store, bao_batches(store, day, retry=retry_sources))
+                store.seed([])
+                collect_benchmarks(store, day, http, stopped=stopped)
             elif phase in {"all", "prepare"}:
                 prepare(store, day, http, retry_sources=retry_sources)
+                if not stopped() and store.config.get("benchmark_securities"):
+                    from ashare_data.market.benchmarks import collect_benchmarks
+
+                    collect_benchmarks(store, day, http, stopped=stopped)
                 if not stopped() and "sohu" in store.config["daily_sources"]:
                     collect_sohu(store, day, http, stopped)
             retry_not_ready(store, day)
             if phase in {"all", "minute", "close"} and not stopped():
+                retry_anchor = capture_day or day
+                for target_day in dict.fromkeys([day, *also_minute_days]):
+                    reopen_minute_gaps(store, target_day, retry_anchor, retry_sources=retry_sources)
                 if not store.db.execute("SELECT 1 FROM scopes WHERE day=?", (day,)).fetchone():
                     raise ValueError("prepare the all-market scope first")
                 collect_minutes(store, day, http, stopped, maximum=max_minute_jobs, also_days=also_minute_days)

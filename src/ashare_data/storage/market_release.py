@@ -407,12 +407,14 @@ class ReleaseWriter:
                 "Input dispositions do not balance: " + source,
             )
         metadata = manifest["metadata"]
-        require(
-            sha_file(self.root / metadata["path"]) == metadata["sha256"],
-            "MARKET_INTEGRITY",
-            "Metadata object changed",
-        )
-        if prior_financial:
+        inherited_metadata = old and not verify_unchanged and metadata == prior.get("metadata")
+        if not inherited_metadata:
+            require(
+                sha_file(self.root / metadata["path"]) == metadata["sha256"],
+                "MARKET_INTEGRITY",
+                "Metadata object changed",
+            )
+        if prior_financial and (not old or metadata != prior.get("metadata")):
             prior_metadata = self.root / prior["metadata"]["path"]
             require(sha_file(prior_metadata) == prior["metadata"]["sha256"],
                     "MARKET_INTEGRITY", "Previous financial metadata changed")
@@ -438,8 +440,14 @@ class ReleaseWriter:
         if manifest.get("financial_reference_tables") or any(
             item.get("kind") == "financial_table" for item in manifest.get("evidence", [])
         ):
-            from ashare_data.storage.financial_release import verify_manifest_contract
-            verify_manifest_contract(self.root, manifest)
+            inherited_financial = (inherited_metadata
+                and prior_financial == manifest.get("financial_reference_tables")
+                and prior.get("financial_table_validation") == manifest.get("financial_table_validation")
+                and [x for x in prior.get("evidence", []) if x.get("kind") == "financial_table"]
+                    == [x for x in manifest.get("evidence", []) if x.get("kind") == "financial_table"])
+            if not inherited_financial:
+                from ashare_data.storage.financial_release import verify_manifest_contract
+                verify_manifest_contract(self.root, manifest)
         from ashare_data.storage.unit_publication import (
             CONTRACT as unit_contract, verify_contract as verify_units, preserves_prior, layers,
         )
@@ -458,6 +466,10 @@ class ReleaseWriter:
                     'Preserve prior coverage evidence on unrelated releases')
         if manifest.get(coverage_contract):
             validate_coverage(self.root, manifest)
+        from ashare_data.storage.membership_release import guard as preserve_memberships
+        preserve_memberships(self, manifest, prior if old else None)
+        from ashare_data.storage.scheduled_facts import verify_publication as preserve_scheduled_facts
+        preserve_scheduled_facts(self, manifest, prior if old else None, old["sha256"] if old else None)
         from ashare_data.storage.native_macro_release import publication_guard
         publication_guard(self, manifest, prior if old else None, old, native_macro_boundary)
         value = {
@@ -926,6 +938,10 @@ class MarketRelease:
         """Financial/reference reader bound to this exact common release."""
         from ashare_data.product.financial_release import FinancialTables
         return FinancialTables(self)
+
+    def scheduled_facts(self):
+        from ashare_data.product.scheduled_facts import ScheduledFacts
+        return ScheduledFacts(self)
 
     def native_macro(self):
         """Explicit native macro source reader pinned to this exact release."""

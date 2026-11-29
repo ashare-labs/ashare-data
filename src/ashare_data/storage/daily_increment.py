@@ -522,7 +522,19 @@ class IncrementStore:
                                  jobs=dict(Counter(x["state"] for x in jobs if x["kind"] == kind)),
                                  venues={v: dict(Counter(x["state"] for x in selected if x["venue"] == v)) for v in ("SH", "SZ", "BJ")})
         complete = (bool(scope) and all(x["expected_state"] != "unknown" for x in scope)
-                    and len(coverage) == len(scope) * 3 and all(x["state"] in COMPLETE_COVERAGE for x in coverage))
+                    and sum(x["kind"] != "benchmark" for x in coverage) == len(scope) * 3
+                    and all(x["state"] in COMPLETE_COVERAGE for x in coverage))
+        benchmarks = self.config.get("benchmark_securities", ())
+        if benchmarks:
+            observed = {x["security"]: x["state"] for x in coverage if x["kind"] == "benchmark"}
+            observed = {s: observed.get(s, "not_collected") for s in benchmarks}
+            by_kind["benchmark"] = dict(
+                states=dict(Counter(observed.values())),
+                expected=len(observed),
+                missing=sum(state not in COMPLETE_COVERAGE for state in observed.values()),
+                securities=observed,
+            )
+            complete = complete and by_kind["benchmark"]["missing"] == 0
         value = dict(schema=SCHEMA, trade_date=day, at=utc_now(), scope_count=len(scope),
                      expected_states=dict(Counter(x["expected_state"] for x in scope)),
                      scope_by_venue=dict(Counter(x["venue"] for x in scope)), kinds=by_kind,

@@ -14,6 +14,7 @@ import subprocess
 from zoneinfo import ZoneInfo
 
 from ashare_data.cli.daily_increment import main as daily_update_cli
+from ashare_data.market.benchmarks import BENCHMARKS, DEFAULT_BENCHMARKS
 from ashare_data.storage.daily_increment import IncrementStore, rebind_config
 
 
@@ -33,6 +34,8 @@ def render_launch_agents(
     registry_profile=None,
     dispatcher_script=None,
     macro_config=None,
+    release_root=None,
+    monitor_config=None,
 ):
     output_dir = Path(output_dir).expanduser().resolve()
     updater_root = Path(updater_root).expanduser().resolve()
@@ -82,6 +85,8 @@ def render_launch_agents(
                 str(updater_root),
                 "--due",
                 "--publish-if-mounted",
+                "--run-report",
+                str(updater_root / "market-evening-latest.json"),
             ],
             "StartCalendarInterval": {"Hour": 20, "Minute": 35},
             "RunAtLoad": False,
@@ -140,6 +145,55 @@ def render_launch_agents(
             },
         )
 
+    if release_root:
+        root = str(Path(release_root).expanduser().resolve())
+        for key, label, hour, minute, command, only_weekdays in (
+            (
+                "reference_membership", "membership-snapshots", 18, 0,
+                ["membership", "run", "--staging", str(updater_root / "membership")], True,
+            ),
+            (
+                "scheduled_facts", "reference-facts", 22, 0,
+                ["scheduled-facts", "run", "--updater-root", str(updater_root),
+                 "--stage", str(updater_root / "scheduled-facts")], False,
+            ),
+        ):
+            launch_label = "local.ashare-data." + label
+            time = {"Hour": hour, "Minute": minute}
+            intervals = [{**time, "Weekday": n} for n in range(1, 6)] if only_weekdays else time
+            plists[key] = _write_plist(
+                output_dir / (launch_label + ".plist"),
+                {
+                    "Label": launch_label,
+                    "ProgramArguments": [market_python, "-B", "-m", "ashare_data.cli",
+                                         *command, "--release-root", root],
+                    "StartCalendarInterval": intervals,
+                    "RunAtLoad": False,
+                    "ProcessType": "Background",
+                    "StandardOutPath": str(logs_dir / (label + ".log")),
+                    "StandardErrorPath": str(logs_dir / (label + ".err.log")),
+                },
+            )
+
+    if monitor_config:
+        label = "local.ashare-data.collection-monitor"
+        plists["collection_monitor"] = _write_plist(
+            output_dir / (label + ".plist"),
+            {
+                "Label": label,
+                "ProgramArguments": [
+                    market_python, "-B", str(Path(__file__).with_name("monitor_collection.py").resolve()),
+                    "--config", str(Path(monitor_config).expanduser().resolve()),
+                    "--output", str(updater_root / "collection-status.json"), "--notify",
+                ],
+                "StartInterval": 300,
+                "RunAtLoad": True,
+                "ProcessType": "Background",
+                "StandardOutPath": str(logs_dir / "collection-monitor.log"),
+                "StandardErrorPath": str(logs_dir / "collection-monitor.err.log"),
+            },
+        )
+
     return plists
 
 
@@ -158,6 +212,8 @@ def setup_collection(
     registry_profile=None,
     dispatcher_script=None,
     macro_config=None,
+    benchmark_securities=None,
+    monitor_config=None,
     backfill_now=False,
     install_launch_agents=False,
 ):
@@ -167,6 +223,10 @@ def setup_collection(
     resolved_cmes_raw = str(Path(cmes_raw_root).expanduser().resolve()) if cmes_raw_root else None
     rebound_existing = (updater_root / "CONFIG.json").exists()
 
+    if benchmark_securities is None:
+        current = json.loads((updater_root / "CONFIG.json").read_bytes()) if rebound_existing else {}
+        benchmark_securities = current.get("benchmark_securities", DEFAULT_BENCHMARKS)
+
     if rebound_existing:
         rebind_config(
             updater_root,
@@ -175,6 +235,7 @@ def setup_collection(
                 "base_release": {"root": resolved_release, "mode": "current"},
                 "cmes_raw_root": resolved_cmes_raw,
                 "retry_window_days": int(retry_window_days),
+                "benchmark_securities": list(dict.fromkeys(benchmark_securities)),
                 "budget_bytes": int(budget_gib * 1024**3),
                 "free_reserve_bytes": int(reserve_gib * 1024**3),
             },
@@ -194,6 +255,8 @@ def setup_collection(
             str(budget_gib),
             "--reserve-gib",
             str(reserve_gib),
+            "--benchmarks",
+            *benchmark_securities,
         ]
         if resolved_cmes_raw:
             init_args.extend(["--cmes-raw-root", resolved_cmes_raw])
@@ -213,6 +276,8 @@ def setup_collection(
         registry_profile=registry_profile,
         dispatcher_script=dispatcher_script,
         macro_config=macro_config,
+        release_root=resolved_release,
+        monitor_config=monitor_config,
     )
 
     installed = []
@@ -244,6 +309,7 @@ def setup_collection(
         "release_mode": persisted_base.get("mode"),
         "cmes_raw_root": persisted.get("cmes_raw_root"),
         "retry_window_days": persisted.get("retry_window_days"),
+        "benchmark_securities": persisted.get("benchmark_securities"),
         "budget_bytes": persisted.get("budget_bytes"),
         "free_reserve_bytes": persisted.get("free_reserve_bytes"),
         "plists": plists,
@@ -267,6 +333,8 @@ def main(argv=None):
     p.add_argument("--registry-profile")
     p.add_argument("--dispatcher-script")
     p.add_argument("--macro-config")
+    p.add_argument("--monitor-config")
+    p.add_argument("--benchmarks", nargs="*", choices=BENCHMARKS)
     p.add_argument("--backfill-now", action="store_true")
     p.add_argument("--install-launch-agents", action="store_true")
     args = p.parse_args(argv)
@@ -284,6 +352,8 @@ def main(argv=None):
         registry_profile=args.registry_profile,
         dispatcher_script=args.dispatcher_script,
         macro_config=args.macro_config,
+        monitor_config=args.monitor_config,
+        benchmark_securities=args.benchmarks,
         backfill_now=args.backfill_now,
         install_launch_agents=args.install_launch_agents,
     )

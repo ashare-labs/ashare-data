@@ -18,9 +18,10 @@
    - 已由正式库 CMES `bars_1m`（`series_id=7`）实际覆盖的 `(证券, 交易日)` 自动标记为 `baseline_covered`，不重复抓取。
    - 若配置 `--cmes-raw-root`，扫描 `packages/new_stock_minutes`、`packages/split_daily` 与 `packages/a_stock_1min`（含 `by-year/<年份>` 目录）补齐缺口；跨多日的原始包按文件内实际日期集合缓存，逐日调用不会漏扫后续日期；分钟线严格校验 240 根常规时段分钟网格，不足 240 根时诚实标记为 `partial` 而非 `complete`。
    - 新浪 1 分钟滚动窗口（`series_id=6`，`datalen=1970`）覆盖的近期交易日全量入库；超出滚动窗口且无 CMES 原始包可补的历史交易日显式记录为 `window_expired`，绝不伪造或插值分钟线；若后续补充了较早日期的分钟线，`publish` 支持在已有区间前或区间中间切分合并并发布，下游可立即读回。
+   - 最近可回溯交易日的残缺、尚未返回或异常分钟线，随收盘采集和晚间任务补试；同一批次每个证券共用一次滚动响应。已有正式库完整日不重复抓取。新浪不可用或返回不全时，可使用东方财富原始分时作为整日备用（`series_id=8`，成交量从手换算为股，成交额为元）；只有 240 个常规分钟全部具有有效原始 OHLC 才采用。不开造旧日零开盘价，不拼接不同源的分钟，原新浪部分数据仍可按 `source="sina"` 查询。
    - 可随时通过 `ashare-data daily-update gaps --root <updater_root>` 查看日线/分钟线覆盖与 `window_expired` 缺口明细。
 3. **两阶段日常定时与原子发布**：
-   - **交易日 16:10（`--phase close`）**：收盘后立即冻结当日全市场代码表并采集新浪 1 分钟滚动窗口。
+   - **交易日 16:10（`--phase close`）**：收盘后立即冻结当日可用的全市场代码表，优先将新浪原始 1 分钟滚动窗口落盘；若当日名单源不可用，按正式库与最近一次名单暂采并标明覆盖待核，不因此错过补采窗口。休市日跳过，CMES 离线补包扫描放在晚间。
    - **每日 20:35（`--due --publish-if-mounted`）**：采集 BaoStock 日线、停复牌状态、复权因子及搜狐兜底日线，并在 `ReleaseWriter` 文件锁保护下将共享分片 Parquet 与增量元数据原子发布为新 `MarketRelease`（无需跨盘硬链接，支持 exFAT 外置盘；当父级元数据含超大规模 CMES 暂存表时自动精简非消费端暂存明细并保留原对象哈希引用）。
 
 ## 免费源编排与统一运行时升级（Track A）
@@ -40,3 +41,26 @@
    - 构建 `ashare-data` wheel 并安装到 `<free_workspace>/.venv`（启用 `free-updates,local-data` 额外依赖）后，运行 `scripts/upgrade_free_update_runtime.py --workspace <free_workspace> --registry <daily_registry.json> --python <unified_venv_python> --macro-config <macro_config.json> --execute`，脚本会自动从原已校验的 `native_sdk_manifest`（或 `--eltdx-source`）将 `eltdx 3.0.3` 迁入统一 `.venv` 并重写全部运行时与 SDK 清单，旧 `.*runtime*` 与 `.native-sdk*` 目录移走后调度器仍可独立启动。
 2. **初始化或迁移已有增量采集目录、执行首次缺口补齐并安装定时任务**：
    - 运行 `scripts/setup_scheduled_collection.py` 指定 `--updater-root`、`--sdk-path`、`--release-root`、`--cmes-raw-root`、`--retry-window-days`、`--market-python`、`--output-plist-dir`（对已有采集目录会自动更新 `CONFIG.json` 并写入 `config-relocations.jsonl`），配合 `--backfill-now` 完成缺口补齐及正式入库，再添加 `--install-launch-agents` 在 Mac mini 上注册定时服务。
+
+## 采集升级：调度与验收
+
+- **基准指数**：新的采集目录默认包含沪深 300、中证 500；旧目录通过
+  `ashare-data daily-update configure --root <updater> --benchmarks 000300.XSHG 000905.XSHG`
+  接上。指数日线在盘后任务中补采，沿同一个市场版本发布。可单独使用
+  `daily-update run --root <updater> --due --phase benchmark --publish-if-mounted`
+  恢复指数缺口。指数价格的单位是点，不把来源的指数成交量当作股票股数。
+- **监控**：盘后任务输出 `market-evening-latest.json`，区分运行中、成功、失败、中断和未挂载待发布。
+  `setup_scheduled_collection.py --monitor-config <json>` 会生成独立 5 分钟监控任务，
+  产出 `<updater>/collection-status.json`。A 宽通过 `ASHARE_COLLECTION_STATUS_PATH`
+  读取这份报告，QuantWeb 在「数据」中展示。配置告警地址及外部失联心跳后再启用生产发送。
+- **分类与公司事项**：调度器生成交易周内 18:00 的 `membership run`，与每天 22:00 的
+  `scheduled-facts run`。各自独立留存采集证据，通过现有市场版本发布锁写入；
+  未成功的来源或未披露的事实不会被写成已覆盖。财报采集包括周末披露。
+- **盘后分钟线**：保留先采再发的两段式，近期缺口在可回溯窗口内补抓；备用源只能用
+  独立、完整的一天补缺，不拼接不同来源的分时价格。超过窗口且无可靠离线文件则保留缺口。
+- **离线补包、Air 样本**：见 [离线行情补包与开发样本](offline-market-tools.md)。
+
+验收至少用一个实际交易日，从同一个已发布版本读取个股与两只指数，再在 A 宽核对基准和超额收益。
+Air 验收使用独立测试库，不注册任务、不发送真实告警。Mini 若仍使用旧版
+`daily_metadata_delta`，不能直接用新市场发布器改写其元数据；先在副本上完成兼容迁移验证，
+再切换正式发布任务。此限制不影响 Air 的独立版本验证。

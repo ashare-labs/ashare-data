@@ -44,7 +44,10 @@ def parser():
     sub = p.add_subparsers(dest="command", required=True)
     sub.add_parser("product", help="Configured local product queries, including registered minute sources")
     sub.add_parser("cmes", help="Offline CMES file import and isolated candidate queries")
+    sub.add_parser("offline", help="Preview offline bar packages and export pinned development samples")
     sub.add_parser("free-updates", help="Frozen CMES menu public-source sample updates and acceptance")
+    sub.add_parser("scheduled-facts", help="Collect and query published filing, distribution and security facts")
+    sub.add_parser("membership", help="Collect and read point-in-time index and industry membership")
     sub.add_parser("native-macro", help="Prepare native macro candidates and query pinned releases")
     sub.add_parser("daily-update", help="Recoverable daily all-market public-source updates")
     from ashare_data.cli.zzshare import add_parsers as add_zzshare_parsers
@@ -340,6 +343,12 @@ def parser():
 
 def main(argv=None):
     argv = list(sys.argv[1:] if argv is None else argv)
+    if argv[:1] == ["scheduled-facts"]:
+        from ashare_data.cli.scheduled_facts import main as scheduled_facts_main
+        return scheduled_facts_main(argv[1:])
+    if argv[:1] == ["membership"]:
+        from ashare_data.cli.membership import main as membership_main
+        return membership_main(argv[1:])
     if argv[:1] == ["native-macro"]:
         from ashare_data.cli.native_macro import main as native_macro_main
         return native_macro_main(argv[1:])
@@ -351,6 +360,10 @@ def main(argv=None):
         from ashare_data.cli.daily_increment import main as daily_increment_main
 
         return daily_increment_main(argv[1:])
+    if argv[:1] == ["offline"]:
+        from ashare_data.cli.offline import main as offline_main
+
+        return offline_main(argv[1:])
     if argv[:1] == ["cmes"]:
         from ashare_data.cli.cmes import main as cmes_main
 

@@ -119,6 +119,27 @@ class ReleasedCorporateView(CorporateHistoryView):
                 kind=row["source"], security=row["security"]
             )
             observations.append(observation)
+        if isinstance(getattr(reader, "release", None), MarketRelease):
+            # Compare normal corporate sources first. Newly acquired observations fill
+            # unrepresented events, rather than reinterpret the frozen CMES baseline.
+            known = {(v["security"], v["type"], v["fields"].get("ex_date")) for v in observations}
+            for row in reader.release.scheduled_facts().distributions(
+                securities, as_of="9999-12-30T00:00:00+00:00"
+            ):
+                native = row["body"]
+                security, source = row["security"], row["source"]
+                if (security, native["type"], row["effective_date"]) in known:
+                    continue
+                source_id = "scheduled:" + source + ":" + security
+                observation = dict(
+                    native, observation_id=row["record_sha256"], security=security,
+                    source_id=source_id, locator=row["key"], observed_at=row["observed_at"],
+                    source_reference=dict(table="reference.scheduled_facts", source=source,
+                        observation_id=row["record_sha256"], source_asset_sha256=row["asset_sha256"],
+                        release_id=reader.release.release_id, manifest_sha256=reader.release.sha256),
+                )
+                self._data["sources"][source_id] = dict(kind=source, security=security)
+                observations.append(observation)
         self._actions = associate_actions(observations, self._data["sources"])
         if cmes_release and any(
             x.get("kind") == "financial_table" and x.get("table") == "corporate_action.events"

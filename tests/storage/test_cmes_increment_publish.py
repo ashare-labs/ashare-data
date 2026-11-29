@@ -478,13 +478,24 @@ def test_setup_and_runtime_upgrade_scripts(tmp_path):
         registry_profile=tmp_path / "reg.json",
         dispatcher_script=Path(__file__).parents[2] / "scripts" / "run_daily_update_registry.py",
         macro_config=tmp_path / "macro.json",
+        monitor_config=tmp_path / "monitor.json",
     )
     assert set(res["plists"]) == {
         "market_close_capture",
         "market_evening_publish",
         "free_registry_dispatch",
         "macro_staging_handoff",
+        "reference_membership",
+        "scheduled_facts",
+        "collection_monitor",
     }
+    from plistlib import loads
+    args = {name: loads(Path(path).read_bytes())["ProgramArguments"] for name, path in res["plists"].items()}
+    assert "--run-report" in args["market_evening_publish"]
+    assert args["reference_membership"][4:6] == ["membership", "run"]
+    assert args["scheduled_facts"][4:6] == ["scheduled-facts", "run"]
+    assert args["collection_monitor"][-1] == "--notify"
+    assert res["benchmark_securities"] == ["000300.XSHG", "000905.XSHG"]
     assert res["installed_launch_agents"] == []
     # Unmounted publish-if-mounted stages cleanly without crashing.
     assert daily_cli(["publish", "--root", str(tmp_path / "inc"), "--if-mounted"]) == 0
