@@ -169,3 +169,104 @@ def test_reviewed_history_enforces_visibility_interval_and_artifact(tmp_path):
     archive.write_text(json.dumps(value))
     with pytest.raises(ValueError, match="current-only source"):
         history.stage_historical(stage, archive)
+
+
+def test_bse_membership_is_price_identity_and_good_capture_survives_same_day_retry(tmp_path, monkeypatch):
+    directory = _patch_sources(monkeypatch)
+    root, stage = tmp_path / "formal", tmp_path / "stage"
+    _setup_release(root)
+    sw = "https://legulegu.com/801011.SI"
+    for hour, body in [(17, ValueError("503")), (18, b"830799.BJ"), (20, ValueError("503"))]:
+        Clock.current = datetime(2026, 10, 26, hour, tzinfo=TZ)
+        source = Capture(stage / "raw", {history.URL: directory, sw: body})
+        (event,) = history.collect(stage, benchmarks={}, industry_levels=(1,), capture=source)["captures"]
+        publish(root, [event["path"]])
+    reader = ReleasedMembership(root)
+    before = reader.snapshot("sw_industry", "801011.SI", date="2026-10-26", as_of="2026-10-26T17:30:00+08:00")
+    assert before["status"] == "failed"
+    after = reader.snapshot("sw_industry", "801011.SI", date="2026-10-26", as_of="2026-10-26T22:00:00+08:00")
+    assert after["status"] == "received" and after["observed_at"] == "2026-10-26T18:00:00+08:00"
+    assert after["members"] == [{"security": "BJ.830799", "name": "830799.BJ"}]
+    for code in ("BJ.830799", "830799.XBSE"):
+        assert reader.industries(code, date="2026-10-26", as_of="2026-10-26T22:00:00+08:00",
+                                 groups=["801011.SI"])["industries"] == ["801011.SI"]
+    assert reader.coverage("sw_industry","801011.SI",days=["2026-10-27"])[0]["status"] == "missing"
+
+
+def test_scheduled_publish_defers_when_volume_unmounted_or_writer_busy(tmp_path, monkeypatch, capsys):
+    _patch_sources(monkeypatch)
+    root, stage = tmp_path / "volume" / "formal", tmp_path / "stage"
+    Clock.current = datetime(2026, 10, 26, 18, tzinfo=TZ)
+    native_collect = history.collect
+    source = Capture(stage / "raw", {"https://oss-ch.csindex.com.cn/000012": b"000001"})
+    monkeypatch.setattr(history, "collect", lambda *a, **kw: native_collect(*a, capture=source, **kw))
+    args = ["membership", "run","--release-root",str(root),"--staging",str(stage),
+            "--benchmark","000012=1","--no-industry"]
+    assert main(args) == 0
+    deferred = json.loads(capsys.readouterr().out)
+    assert deferred["publication"]["deferred"] and not root.parent.exists()
+    staged = list((stage / "snapshots").glob("*.json"))
+    assert staged and json.loads(staged[0].read_bytes())["status"] == "received"
+    _setup_release(root)
+    with ReleaseWriter(root):
+        assert main(args) == 0
+        assert json.loads(capsys.readouterr().out)["publication"]["reason"] == "writer_busy"
+    assert main(["membership", "publish", "--staging", str(stage), "--release-root", str(root)]) == 0
+    assert json.loads(capsys.readouterr().out)["published"] == 1
+
+
+def test_legacy_bse_rows_and_historical_archive_preserve_source_identity(tmp_path):
+    from ashare_data.storage.membership_release import member_rows, validate
+    root, stage = tmp_path / "formal", tmp_path / "stage"
+    _setup_release(root)
+    archive = tmp_path / "archive.json"
+    value = dict(schema="ad.reviewed_historical_membership.v1", kind="sw_industry", group="801011.SI",
+                 members=[dict(security="830799.XBSE", name="example")], expected_count=1,
+                 evidence=dict(authority="reviewed fixture",document_id="A",archive_url="https://example.com/a"),
+                 effective_from="2024-01-05",effective_through="2024-01-06",published_at="2024-01-04T17:00:00+08:00")
+    archive.write_text(json.dumps(value))
+    path = history.stage_historical(stage, archive)
+    event = json.loads(path.read_bytes())
+    assert event["members"] == member_rows(value["members"])
+    # A previously staged/committed v1 object preserves original bytes and still resolves explicitly.
+    event["members"] = value["members"]
+    path.write_text(json.dumps(event))
+    receipt = publish(root, [path])
+    projected = ReleasedMembership(root, receipt["release_id"],manifest_sha256=receipt["sha256"]).snapshot(
+        "sw_industry", "801011.SI",date="2024-01-05",as_of="2024-01-05T18:00:00+08:00")
+    assert projected["members"] == [{"security":"BJ.830799","name":"example"}]
+    assert json.loads(path.read_bytes())["members"] == value["members"]
+    with pytest.raises(DataError,match="duplicate"):
+        validate({**event,"members":value["members"]+projected["members"],"expected_count":2})
+
+
+def test_due_scheduler_retries_only_publication(tmp_path, monkeypatch, capsys):
+    from datetime import datetime
+    from ashare_data.cli import membership as cli
+    from ashare_data.providers.free_updates import membership_history
+    from zoneinfo import ZoneInfo
+
+    class Clock:
+        at = datetime(2026, 11, 27, 18, tzinfo=ZoneInfo("Asia/Shanghai"))
+
+        @classmethod
+        def now(cls, _):
+            return cls.at
+
+    calls = []
+    monkeypatch.setattr(cli, "datetime", Clock)
+    monkeypatch.setattr(membership_history, "collect", lambda *_, **__: (
+        calls.append("collect") or {"discovery_errors": [], "captures": []}
+    ))
+
+    def publish(*_, **__):
+        calls.append("publish")
+        return {"deferred": calls.count("publish") == 1}
+
+    monkeypatch.setattr(cli, "publish", publish)
+    argv = ["run", "--due", "--staging", str(tmp_path / "stage"), "--release-root", str(tmp_path / "formal")]
+    assert cli.main(argv) == 0
+    Clock.at = datetime(2026, 11, 28, 0, 5, tzinfo=Clock.at.tzinfo)
+    assert cli.main(argv) == cli.main(argv) == 0
+    assert calls == ["collect", "publish", "publish"]
+    assert '"collection_day": "2026-11-27"' in capsys.readouterr().out

@@ -9,7 +9,7 @@ from ashare_data.providers.cmes import native_security
 from ashare_data.providers.daily_sources import assess_minutes, session_labels
 
 SOURCE = "eastmoney_trends"
-SERIES = 8
+SERIES = 12  # CMES owns 8..11 for its 5/15/30/60-minute bars.
 WINDOW = 5
 URL = "https://push2his.eastmoney.com/api/qt/stock/trends2/get?"
 
@@ -45,11 +45,16 @@ def assess(body, security, day):
     raw = data.get("trends")
     if not isinstance(raw, list) or data.get("trendsTotal") != len(raw) or len(raw) > WINDOW * 241:
         raise ValueError("inconsistent Eastmoney minute row count")
-    converted = []
-    for value in raw:
+    converted, locators, opening_snapshots = [], [], []
+    for i, value in enumerate(raw):
         label, opening, close, high, low, volume, amount, _ = value.split(",")
         if datetime.strptime(label, "%Y-%m-%d %H:%M").isoformat(" ", timespec="minutes") != label:
             raise ValueError("invalid Eastmoney minute label")
+        if label.endswith(" 09:30"):
+            opening_snapshots.append(dict(source_row=i, native=value, native_label=label + ":00",
+                                          disposition="resolved_unused", reason="opening_snapshot"))
+            continue
+        locators.append(i)
         converted.append(dict(
             day=label + ":00", open=opening, close=close, high=high, low=low,
             volume=str(Decimal(volume) * 100), amount=amount,
@@ -57,6 +62,7 @@ def assess(body, security, day):
     rows, coverage = assess_minutes(json.dumps(converted).encode(), day, WINDOW * 241)
     regular = session_labels(day)
     for row in rows:
+        row["source_row"] = locators[row["source_row"]]
         row["native"] = raw[row["source_row"]]
         if row["disposition"] == "adopted" and row["native_label"] not in regular:
             # The upstream 09:30 observation is an opening snapshot, not the 09:31 bar.
@@ -64,6 +70,11 @@ def assess(body, security, day):
             coverage["observed_count"] -= 1
             coverage["adopted"] -= 1
             coverage["resolved_unused"] += 1
+    rows.extend(opening_snapshots)
+    rows.sort(key=lambda r: r["source_row"])
+    coverage["input_rows"] = coverage["returned_rows"] = len(raw)
+    coverage["resolved_unused"] += len(opening_snapshots)
+    coverage["extra_labels"] = [label for label in coverage["extra_labels"] if label in regular]
     coverage.update(
         source=SOURCE, unit_contract="native OHLC; volume lots*100; amount CNY",
         interval_semantics="native Asia/Shanghai minute labels; no source stitching",

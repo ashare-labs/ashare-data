@@ -15,7 +15,7 @@ class ScheduledFacts:
         self.release = release
         self._layers = layers(release.manifest)
 
-    def _query(self, kind, security, cutoff, *, key=None, date=None, start=None, end=None, source=None):
+    def _query(self, kind, security, cutoff, *, key=None, date=None, start=None, end=None, source=None, latest_by_security=False):
         securities = [security] if isinstance(security, str) else list(security)
         require(kind in KINDS and all(x in self.release.identifiers for x in securities),
                 "SCHEDULED_FACTS_QUERY", "Use supported fact type and known frozen securities")
@@ -40,7 +40,8 @@ class ScheduledFacts:
             # Distinct for replayed observations which may occur in a larger reclaimed input.
             sql = ("SELECT DISTINCT * FROM read_parquet(?) WHERE " +
                    " AND ".join(clause for clause, _ in filters) +
-                   " ORDER BY observed_at DESC, record_sha256")
+                   (" QUALIFY observed_at = max(observed_at) OVER (PARTITION BY security)"
+                    if latest_by_security else "") + " ORDER BY observed_at DESC, record_sha256")
             query = db.execute(sql, [paths, *(value for _, value in filters)])
             names = [v[0] for v in query.description]
             results = [dict(zip(names, values, strict=True)) for values in query.fetchall()]
@@ -75,14 +76,23 @@ class ScheduledFacts:
         return self._latest(self._query("filing", security, as_of, key=statement, date=period, source="sina"))
 
     def distribution_events(self, security, *, start, end, as_of, source="sina_actions"):
-        require(source in {"sina_actions", "baostock"}, "SCHEDULED_FACTS_QUERY", "Select one action source")
+        require(source in {"sina_actions", "sina_action_detail", "baostock"}, "SCHEDULED_FACTS_QUERY", "Select one action source")
         return self.distributions([security], as_of=as_of, sources=[source], start=start, end=end)
 
-    def distributions(self, securities, *, as_of, sources=("sina_actions", "baostock"),
+    def distributions(self, securities, *, as_of, sources=("sina_actions", "sina_action_detail", "baostock"),
                       start=None, end=None):
         groups = {}
         for source in sources:
             for v in self._query("distribution", securities, as_of, start=start, end=end, source=source):
+                # Older receipts mapped the proposal announcement to implementation.
+                # Re-project from the immutable provider fields, not from inferred dates.
+                native = v["body"].get("native_fields") or {}
+                if source == "baostock" and ("dividPlanAnnounceDate" in native or "dividPlanDate" in native or "dividOperateDate" in native):
+                    fields = v["body"]["fields"]
+                    for key, column in (("plan_announcement_date", "dividPlanAnnounceDate"),
+                                        ("announcement_date", "dividPlanDate")):
+                        d = native.get(column)
+                        fields[key] = None if d in (None, "", "--", "0000-00-00") else exact_day(d)
                 groups.setdefault((source, v["security"], v["key"]), []).append(v)
         # Return supplier representations for downstream source reconciliation; never sum them.
         return sorted((self._latest(v) for v in groups.values()),
@@ -97,6 +107,12 @@ class ScheduledFacts:
         for v in self._query("security_status", securities, as_of, start=start, end=end, source="baostock"):
             groups.setdefault((v["security"], v["effective_date"]), []).append(v)
         return {key: self._latest(v) for key, v in groups.items()}
+
+    def security_lifetimes(self, securities, *, as_of):
+        groups = {}
+        for v in self._query("security_lifetime", securities, as_of, source="baostock", latest_by_security=True):
+            groups.setdefault(v["security"], []).append(v)
+        return {sid: self._latest(values) for sid, values in groups.items()}
 
     def security_lifetime(self, security, day, *, as_of):
         """Use an observed IPO/exit date, not the latest universe's membership for past dates."""

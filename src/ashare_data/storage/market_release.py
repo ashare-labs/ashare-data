@@ -6,7 +6,7 @@ Changed chunks produce new objects. Every earlier manifest and object is retaine
 """
 
 from collections import OrderedDict
-from contextlib import closing, contextmanager
+from contextlib import closing, contextmanager, nullcontext
 from copy import deepcopy
 import fcntl
 import hashlib
@@ -701,7 +701,7 @@ class MarketRelease:
             and r.get("scope_end", r["last_date"]) >= start_s
         ]
 
-    def read(self, table, security, start, end, *, series_id=None):
+    def read(self, table, security, start, end, *, series_id=None, reader=None):
         require(
             table in BAR_TABLES, "MARKET_TABLE", "Choose a logical market fact table"
         )
@@ -713,9 +713,8 @@ class MarketRelease:
         if not items:
             return []
         column = "trade_date" if table == "bars_1d" else "label_at"
-        c = connection()
         result = []
-        try:
+        with (closing(connection()) if reader is None else nullcontext(reader)) as c:
             # Different series can retain different physical numeric representations.
             # A SQL union of DOUBLE and DECIMAL silently rounds decimal source values.
             unique = {
@@ -752,8 +751,6 @@ class MarketRelease:
                 while batch := cursor.fetchmany(4096):
                     result.extend(dict(zip(names, row)) for row in batch)
             return sorted(result, key=lambda r: (r[column], r["series_id"]))
-        finally:
-            c.close()
 
     def _scoped_relation(self, items, series_id):
         verified_by_path = {

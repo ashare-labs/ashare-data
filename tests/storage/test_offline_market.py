@@ -115,8 +115,8 @@ def test_preview_publish_replay_and_relocatable_sample(tmp_path):
                   "--types", "bars_1d", "bars_1m", "calendar", "security_status")
     assert result["source_manifest_sha256"] == pinned.sha256
     assert result["counts"] == {"bars_1d": 1, "bars_1m": 1,
-        "calendar": {"calendar": 2, "cmes_calendar": 4},
-        "security_status": {"listing_facts": 0, "cmes_st": 1}}
+        "calendar": {"calendar": 3, "cmes_calendar": 6},
+        "security_status": {"listing_facts": 0, "cmes_st": 2}}
     assert (root / "CURRENT.json").read_bytes() == clean
     restored = shutil.move(destination, tmp_path / "sample-on-air")
     sample = MarketRelease(restored)
@@ -235,7 +235,50 @@ def test_sample_scheduled_revisions_and_intact_membership_keep_production_reader
     original = ReleasedMembership.from_release(formal)
     params = {"date": "2024-01-03", "as_of": after}
     selected = reader.snapshot("csi_index", "000300", **params)
-    assert selected["members"] == membership["members"]  # Do not truncate an index to sample symbols.
+    assert selected["members"] == original.snapshot("csi_index", "000300", **params)["members"]
+    assert len(selected["members"]) == 2  # Do not truncate an index to sample symbols.
     assert selected["snapshot_sha256"] == original.snapshot("csi_index", "000300", **params)["snapshot_sha256"]
     assert reader.snapshot("csi_index", "000905", **params)["status"] == "missing"
     assert reader.snapshot("csi_index", "000300", date="2024-01-04", as_of=revised)["status"] == "failed"
+
+
+def test_price_sample_keeps_overlay_evidence_calendar_st_and_prior_period_filing(tmp_path):
+    from contextlib import closing
+    import sqlite3
+
+    from ashare_data.product.released_cmes_facts import ReleasedCmesFacts
+    from ashare_data.storage.development_sample import export_sample
+    from ashare_data.storage.market_release import ReleaseWriter
+    from ashare_data.storage.scheduled_facts import publish, row
+
+    root = _baseline(tmp_path)
+    other = "000001.XSHE"  # Jan 4: formal ST snapshot contains only STOCK; other has a negative result.
+    as_of = "2024-01-03T18:00:00+08:00"
+    publish(root, [row("filing", other, "lrb", "2023-12-31", as_of, "sina", "0"*64,
+                       {"source_revision_id": "first-disclosure"})])
+    parent = MarketRelease(root)
+    with parent.metadata() as src, ReleaseWriter(root, free_reserve_bytes=0) as writer:
+        path = writer.work / "delta.sqlite3"
+        with closing(sqlite3.connect(path)) as delta:
+            for name in ("source_assets", "source_aliases", "data_batches", "batch_inputs"):
+                delta.execute(src.execute("SELECT sql FROM sqlite_master WHERE name=?", [name]).fetchone()[0])
+            alias = list(src.execute("SELECT * FROM source_aliases WHERE instrument_id=? LIMIT 1",
+                                     [parent.identifiers[other]]).fetchone())
+            idx = [r[1] for r in src.execute("PRAGMA table_info(source_aliases)")].index("source_symbol")
+            alias[idx] = "SAMPLE-DELTA-ALIAS"
+            delta.execute("INSERT INTO source_aliases VALUES("+",".join("?" for _ in alias)+")", alias)
+            delta.commit()
+        body = dict(parent.manifest, daily_metadata_delta={"schema": "ad.daily-metadata-delta.v1",
+                    "object": writer.object(path, "sqlite3")})
+        writer.publish(body, expected_parent=parent.release_id, expected_parent_sha256=parent.sha256)
+    result = export_sample(root, tmp_path / "sample", securities=[other],
+                           start="2024-01-03", end="2024-01-03", types=["bars_1d"])
+    assert result["context"]["previous_sessions"] == 1 and result["context"]["next_session"] == "2024-01-04"
+    restored = MarketRelease(tmp_path / "sample")
+    with restored.metadata() as db:
+        assert db.execute("SELECT count(*) FROM source_aliases WHERE source_symbol='SAMPLE-DELTA-ALIAS'").fetchone()[0] == 1
+    assert set(restored.identifiers) == {other}
+    assert ReleasedCmesFacts(restored).st_status(other, "2024-01-04")["value"] is False
+    facts = restored.scheduled_facts()
+    assert facts.financial_report(other, "lrb", "2023-12-31", as_of=as_of)["body"]["source_revision_id"] == "first-disclosure"
+    assert facts.financial_report(other, "lrb", "2023-12-31", as_of="2024-01-03T17:00:00+08:00") is None

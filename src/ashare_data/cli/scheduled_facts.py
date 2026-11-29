@@ -2,6 +2,7 @@
 
 import argparse
 from collections import Counter
+from decimal import Decimal
 from contextlib import closing
 from datetime import date, datetime, timedelta
 import fcntl
@@ -14,7 +15,7 @@ from ashare_data.providers.daily_sources import IncrementHTTP, SourceUnavailable
 from ashare_data.providers.free_updates.free_update_budget import financial_fetcher
 from ashare_data.providers.scheduled_facts import (
     FAMILIES, bao_rows, capture_scope, collect_bao_distributions, load_bao_for_day, prepare_sina,
-    select_notices, sina_observations,
+    select_notices, sina_observations, collect_share_credits, dividend_requests,
 )
 from ashare_data.storage.market_release import MarketRelease
 from ashare_data.storage.scheduled_facts import exact_day, publish
@@ -54,6 +55,13 @@ def run(release_root, updater_root, stage, day, *, shards=30, securities=(), int
 
 def _run(release_root, updater_root, stage, batch, day, shards, securities,
          interval, lookback_days, notice_window, fetcher, disclosure_http, max_jobs, dividend_collector):
+    stamp = datetime.now(SHANGHAI).isoformat()
+    if not (release_root / "CURRENT.json").is_file():
+        result = dict(date=day, actual_run_at=stamp, publication_state="waiting_for_market",
+                      disclosure_discovery={"state": "not_visited"}, pending={"waiting_for_market": 1},
+                      offerings={}, gaps=[], published=None)
+        e.atomic(batch / "result.json", e.encoded(result))
+        return result
     release = MarketRelease(release_root)
     scope = {s: list(FAMILIES) for s in capture_scope(release, day, shards, securities)}
     expected = _open_day(updater_root, day)
@@ -67,6 +75,9 @@ def _run(release_root, updater_root, stage, batch, day, shards, securities,
             try:
                 http = disclosure_http or IncrementHTTP(stage / "disclosures", stage, interval=interval)
                 first = (date.fromisoformat(day) - timedelta(days=notice_window-1)).isoformat()
+                # A pagination retry must not be pinned to last attempt's individual cached pages.
+                if isinstance(http, IncrementHTTP):
+                    http.history.refresh = True
                 recent, notices, summary = select_notices(http, first, day, release)
                 for s, families in recent.items():
                     scope.setdefault(s, families)
@@ -110,23 +121,73 @@ def _run(release_root, updater_root, stage, batch, day, shards, securities,
                             if "sina_actions" in json.loads(x["body"])["requested_families"]
                             and not x["security"].startswith("BJ."))
     collect = dividend_collector or collect_bao_distributions
-    distributions, dividend_gaps = collect(updater_root, batch, day, dividend_symbols)
+    requests = dividend_requests(day, dividend_symbols, records)
+    distributions, dividend_gaps = collect(updater_root, batch, day, requests)
+    events = [x for x in (*records, *distributions) if x["kind"] == "distribution"]
+    if events:
+        details, detail_gaps = collect_share_credits(events, IncrementHTTP(batch / "sina-details", stage, interval=interval))
+        distributions.extend(details)
+        dividend_gaps.extend(detail_gaps)
+        needs_payment, has_payment = set(), set()
+        for x in events:
+            fields = json.loads(x["body"])["fields"]
+            key = (x["security"], x["key"], x["effective_date"])
+            if fields.get("payment_date"):
+                has_payment.add(key)
+            if Decimal(fields.get("cash_per_share") or "0") > 0:
+                needs_payment.add(key)
+        dividend_gaps.extend(dict(task="query_dividend_data", security=sid, ex_date=ex,
+                                  state="cash_payment_date_unavailable")
+                             for sid, _, ex in sorted(needs_payment - has_payment))
     gaps.extend(dividend_gaps)
     records.extend(bao)
     records.extend(distributions)
     records.extend(notices)
     result = {
         "date": day,
+        "actual_run_at": stamp,
         "known_trade_day": expected,
         "disclosure_discovery": discovery,
         "sina_issuers_requested": len(scope),
         "pending": dict(Counter(x["state"] for x in gaps)),
         "gaps": gaps,
         "offerings": dict(Counter(x["kind"] for x in records)),
-        "published": publish(release_root, records),
+        "published": None,
     }
+    try:
+        if not (release_root / "CURRENT.json").is_file():
+            raise FileNotFoundError("Formal release is not mounted")
+        result["published"] = publish(release_root, records)
+        result["publication_state"] = "published"
+    except (BlockingIOError, FileNotFoundError) as exc:
+        result["publication_state"] = "deferred"
+        result["pending"]["publish_deferred"] = 1
+        result["gaps"].append(dict(task="publish", state="deferred", reason=str(exc)))
     e.atomic(batch / "result.json", e.encoded(result))
     return result
+
+
+def due_days(stage, now, window=3):
+    """Resume deferred publication and fill recent missed dates after the first run."""
+    stage = Path(stage).expanduser()
+    local = now.astimezone(SHANGHAI)
+    latest = local.date() - timedelta(days=local.hour < 22)
+    existing = {p.name for p in stage.glob("????-??-??") if p.is_dir()}
+    earliest = min(existing, default=latest.isoformat())
+    for offset in range(window):
+        day = (latest - timedelta(days=offset)).isoformat()
+        if day < earliest:
+            continue
+        path = stage / day / "result.json"
+        try:
+            result = json.loads(path.read_bytes())
+        except FileNotFoundError:
+            yield day
+            continue
+        if result.get("publication_state") in {"deferred", "waiting_for_market"} or (
+            result.get("disclosure_discovery", {}).get("state") == "error" and offset == 0
+        ):
+            yield day
 
 
 def main(argv=None):
@@ -135,7 +196,9 @@ def main(argv=None):
     runner = sub.add_parser("run")
     for name in ("release-root", "updater-root", "stage"):
         runner.add_argument("--" + name, required=True)
-    runner.add_argument("--date", default=datetime.now(SHANGHAI).date().isoformat())
+    date_mode = runner.add_mutually_exclusive_group()
+    date_mode.add_argument("--date")
+    date_mode.add_argument("--due", action="store_true", help="Run due checks and resume recent publication gaps")
     runner.add_argument("--shards", type=int, default=30, help="reconciliation rotation (changes always run urgently)")
     runner.add_argument("--security", action="append", default=[], help="explicit development/targeted scope")
     runner.add_argument("--interval", type=float, default=2)
@@ -153,12 +216,17 @@ def main(argv=None):
     reader.add_argument("--statement", choices=["fzb", "lrb", "llb"])
     args = p.parse_args(argv)
     if args.command == "run":
-        result = run(args.release_root, args.updater_root, args.stage, args.date,
-                     shards=args.shards, securities=args.security, interval=args.interval,
-                     lookback_days=args.lookback_days, notice_window=args.notice_window, max_jobs=args.max_jobs)
-        print(json.dumps(result, ensure_ascii=False), flush=True)
-        # The records actually obtained are still published even if other sources failed.
-        return 1 if result["pending"] or result["disclosure_discovery"]["state"] == "error" else 0
+        now = datetime.now(SHANGHAI)
+        days = due_days(args.stage, now) if args.due else [args.date or now.date().isoformat()]
+        code = 0
+        for day in days:
+            result = run(args.release_root, args.updater_root, args.stage, day,
+                         shards=args.shards, securities=args.security, interval=args.interval,
+                         lookback_days=args.lookback_days, notice_window=args.notice_window, max_jobs=args.max_jobs)
+            print(json.dumps(result, ensure_ascii=False), flush=True)
+            if result["pending"] or result["disclosure_discovery"]["state"] == "error":
+                code = 1
+        return code
     frozen = MarketRelease(args.release_root, args.release_id)
     api = frozen.scheduled_facts()
     security, day, cutoff = args.security, args.date, args.as_of

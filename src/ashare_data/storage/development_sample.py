@@ -3,6 +3,7 @@
 from collections import defaultdict
 from contextlib import closing
 from pathlib import Path
+import json
 import re
 import sqlite3
 from tempfile import NamedTemporaryFile, TemporaryDirectory
@@ -12,6 +13,7 @@ from ashare_data.providers.cmes import native_security, normalize_security
 from ashare_data.storage.market_release import MarketRelease, ReleaseWriter, atomic_write, canonical, connection
 
 from ashare_data.storage.offline_market import _day
+from ashare_data.storage.sample_references import financial_sample, metadata_source
 
 SAMPLE_TYPES = ("bars_1d", "bars_1m", "calendar", "security_status", "scheduled_facts", "membership")
 _MEMBERSHIP_GROUP = re.compile(r"(?:csi_index/[0-9]{6}|sw_industry/[0-9]{6}\.SI)")
@@ -47,8 +49,8 @@ def _native_id(security):
     return native_security(security).replace(".", "").lower()
 
 
-def _metadata(release, target, ids, securities, types, start, end, summary, batches, assets):
-    with release.metadata() as source, closing(sqlite3.connect(target)) as db:
+def _metadata(release, target, ids, securities, types, start, end, summary, batches, assets, financial, batch_keys):
+    with metadata_source(release) as source, closing(sqlite3.connect(target)) as db:
         _table_copy(source, db, "metadata", schema_only=True)
         db.execute("CREATE TABLE IF NOT EXISTS metadata(key TEXT PRIMARY KEY, value TEXT NOT NULL)")
         db.execute("INSERT INTO metadata VALUES('calendar_scope',?)", (
@@ -64,6 +66,18 @@ def _metadata(release, target, ids, securities, types, start, end, summary, batc
         _table_copy(source, db, "release_issuers", _in("issuer_id", issuer_ids), issuer_ids)
         _table_copy(source, db, "series_contracts")
         _table_copy(source, db, "release_contracts", "name='minute_selection'")
+        if financial:
+            db.execute("CREATE TABLE IF NOT EXISTS release_contracts(name TEXT PRIMARY KEY,body TEXT)")
+            db.execute("INSERT INTO release_contracts VALUES('financial_reference_tables',?)",
+                       [json.dumps(financial)])
+        keys = [canonical({"security": sec}).decode() for sec in securities]
+        for name in ("cmes_business_selection", "cmes_business_conflicts"):
+            _table_copy(source, db, name, "table_name='reference.cmes_company' AND " +
+                        _in("business_key", keys), keys)
+        # Capture batches can be distinct from price batches, including non-CMES corporate evidence.
+        if batch_keys:
+            batches = sorted(set(batches) | {r[0] for r in source.execute(
+                "SELECT batch_id FROM data_batches WHERE " + _in("batch_key", batch_keys), sorted(batch_keys))})
         ios = sorted({_native_id(s) for s in securities})
         _table_copy(source, db, "listing_facts", _in("symbol", ios), ios,
                     schema_only="security_status" not in types)
@@ -76,6 +90,14 @@ def _metadata(release, target, ids, securities, types, start, end, summary, batc
                     schema_only="calendar" not in types)
         _table_copy(source, db, "cmes_st", _in("security", securities) + " AND trade_date BETWEEN ? AND ?",
                     [*securities, start, end], schema_only="security_status" not in types)
+        if "security_status" in types and db.execute(
+                "SELECT 1 FROM sqlite_master WHERE name='cmes_st'").fetchone():
+            # Negative ST membership is observable only on a real source snapshot date.
+            source_days = "sample_st_snapshot_dates" if source.execute(
+                "SELECT 1 FROM sqlite_master WHERE name='sample_st_snapshot_dates'").fetchone() else "cmes_st"
+            db.execute("CREATE TABLE sample_st_snapshot_dates(trade_date TEXT PRIMARY KEY)")
+            db.executemany("INSERT INTO sample_st_snapshot_dates VALUES(?)", source.execute(
+                f"SELECT DISTINCT trade_date FROM {source_days} WHERE trade_date BETWEEN ? AND ?", (start, end)))
         _table_copy(source, db, "increment_coverage", _in("security", securities) + " AND day BETWEEN ? AND ?",
                     [*securities, start, end], schema_only="security_status" not in types)
         _table_copy(source, db, "increment_instruments", _in("security", securities), securities,
@@ -110,6 +132,8 @@ def _metadata(release, target, ids, securities, types, start, end, summary, batc
                 db.executemany(f"INSERT INTO {tbl} VALUES (" + ",".join("?" for _ in rows.description)
                                + ")", (tuple(r) for r in rows))
         _table_copy(source, db, "release_daily_summary", schema_only=True)
+        db.execute("CREATE TABLE IF NOT EXISTS release_daily_summary(instrument_id INTEGER,series_id INTEGER,"
+                   "source TEXT,rows INTEGER,first TEXT,last TEXT)")
         has_series = any(r[1] == "series_id"
                          for r in db.execute("PRAGMA table_info(release_daily_summary)"))
         combined = {}
@@ -165,10 +189,12 @@ def _scheduled_sample(source, writer, sample, start, end, securities, facts_kind
     query = (
         "SELECT DISTINCT " + ",".join(_COLUMNS) + " FROM read_parquet(?, union_by_name=true) "
         "WHERE security=ANY(?) AND kind=ANY(?) AND "
-        "(kind='security_lifetime' OR effective_date BETWEEN ? AND ?) ORDER BY record_sha256"
+        "(kind='security_lifetime' OR effective_date BETWEEN ? AND ? OR "
+        "(kind='filing' AND effective_date<=? AND CAST(observed_at AS TIMESTAMPTZ) < "
+        "CAST(? AS TIMESTAMPTZ) + INTERVAL '1 day')) ORDER BY record_sha256"
     )
     with closing(connection(threads=2)) as db:
-        cursor = db.execute(query, [paths, securities, facts_kinds, start, end])
+        cursor = db.execute(query, [paths, securities, facts_kinds, start, end, end, end + "T00:00:00+08:00"])
         names = [column[0] for column in cursor.description]
         observations = [dict(zip(names, values, strict=True)) for values in cursor.fetchall()]
     counts = defaultdict(int)
@@ -178,7 +204,7 @@ def _scheduled_sample(source, writer, sample, start, end, securities, facts_kind
 
 
 def export_sample(release_root, destination, *, securities, start, end, types=("bars_1d", "calendar"),
-                  release_id=None, manifest_sha256=None, membership_groups=(), facts_kinds=None):
+                  release_id=None, manifest_sha256=None, membership_groups=(), facts_kinds=None, warmup_sessions=20):
     start, end = _day(start), _day(end)
     require(start <= end, "SAMPLE_DATES", "Start must not follow end")
     release = MarketRelease(release_root, release_id, expected_manifest_sha256=manifest_sha256)
@@ -194,7 +220,14 @@ def export_sample(release_root, destination, *, securities, start, end, types=("
         and all(_MEMBERSHIP_GROUP.fullmatch(group) for group in membership_groups),
         "SAMPLE_MEMBERSHIP", "Select membership groups as csi_index/000300 or sw_industry/801010.SI",
     )
-    if "scheduled_facts" in types:
+    price_sample = any(t.startswith("bars_") for t in types)
+    effective_types = set(types)
+    if price_sample:
+        effective_types.update(("bars_1d", "calendar", "security_status"))
+        if release.manifest.get("scheduled_facts"):
+            effective_types.add("scheduled_facts")
+    effective_types = sorted(effective_types)
+    if "scheduled_facts" in effective_types:
         from ashare_data.storage.scheduled_facts import KINDS
 
         facts_kinds = sorted(set(facts_kinds) if facts_kinds is not None else KINDS)
@@ -208,29 +241,39 @@ def export_sample(release_root, destination, *, securities, start, end, types=("
     ids = sorted({release.identifiers[s] for s in securities})
     by_table = defaultdict(int)
     missing = []
-    if release.manifest.get("daily_metadata_delta") and any(
-        t in types for t in ("calendar", "security_status")
-    ):
-        require(False, "SAMPLE_DELTA_PARENT",
-                "This release has layered metadata. Export bars only until its reference reader can materialize the layers.")
+    require(type(warmup_sessions) is int and warmup_sessions >= 0, "SAMPLE_WARMUP", "Use a nonnegative warmup")
+    with release.metadata() as db:
+        before = [r[0] for r in db.execute(
+            "SELECT date FROM calendar WHERE date < ? ORDER BY date DESC LIMIT ?", (start, max(1, warmup_sessions)))]
+        successor = db.execute("SELECT min(date) FROM calendar WHERE date>?", (end,)).fetchone()[0]
+        issuer_ids = [r[0] for r in db.execute("SELECT DISTINCT issuer_id FROM release_issuer_instruments "
+                     "WHERE " + _in("instrument_id", ids), ids)] if db.execute(
+                         "SELECT 1 FROM sqlite_master WHERE name='release_issuer_instruments'").fetchone() else []
+    data_start = before[-1] if before else start
+    calendar_end = successor or end
+    # Calendar and listing/status context are intrinsic dependencies of executable bar samples.
     receipt = dict(schema="ad-market-dev-sample.v1",
                    source_release_id=release.release_id, source_manifest_sha256=release.sha256,
-                   securities=securities, first_date=start, last_date=end, types=types,
+                   securities=securities, first_date=start, last_date=end, types=types, included_types=effective_types,
+                   context=dict(first_date=data_start, last_calendar_date=calendar_end,
+                                previous_sessions=len(before), requested_warmup_sessions=warmup_sessions,
+                                next_session=successor),
                    membership_groups=membership_groups, facts_kinds=facts_kinds or [],
                    usage="development projection only; not a production replacement")
     with TemporaryDirectory(prefix=".market-sample-", dir=out.parent) as workspace:
         stage = Path(workspace) / "sample"
         with ReleaseWriter(stage, free_reserve_bytes=0) as writer, closing(connection()) as c:
             objects, batches, assets, summary = [], set(), set(), {}
-            for table in [t for t in types if t.startswith("bars_")]:
+            for table in [t for t in effective_types if t.startswith("bars_")]:
                 for iid in ids:
-                    items = release.selected_files(table, iid, start, end)
+                    lo_date = data_start if table == "bars_1d" else start
+                    items = release.selected_files(table, iid, lo_date, end)
                     found = False
                     for series in sorted({i["series_id"] for i in items}):
                         relation = release._scoped_relation(
                             [i for i in items if i["series_id"] == series], series)
                         query = f"SELECT * FROM {relation} WHERE trade_date BETWEEN ?::DATE AND ?::DATE"
-                        params = [start, end]
+                        params = [lo_date, end]
                         total, lo, hi = c.execute(
                             f"SELECT count(*),min(trade_date),max(trade_date) FROM ({query})", params
                         ).fetchone()
@@ -261,7 +304,10 @@ def export_sample(release_root, destination, *, securities, start, end, types=("
                         missing.append(dict(table=table, instrument_id=iid,
                                             securities=[s for s in securities if release.identifiers[s] == iid]))
             meta = writer.work / "sample.sqlite3"
-            _metadata(release, meta, ids, securities, types, start, end, summary, sorted(batches), assets)
+            evidence, financial, batch_keys, ref_assets = financial_sample(
+                release, writer, securities, issuer_ids, data_start, calendar_end)
+            _metadata(release, meta, ids, securities, effective_types, data_start, calendar_end,
+                      summary, sorted(batches), assets | ref_assets, financial, batch_keys)
             with closing(sqlite3.connect(meta)) as db:
                 for datum, names in (
                     ("calendar", ("calendar", "cmes_calendar")),
@@ -276,6 +322,11 @@ def export_sample(release_root, destination, *, securities, start, end, types=("
                         }
             manifest = dict(metadata=writer.object(meta, "sqlite3"), files=objects,
                             input_dispositions={}, sample=receipt)
+            if evidence:
+                manifest["evidence"] = evidence
+            if financial:
+                manifest["financial_reference_tables"] = financial
+                manifest["financial_table_validation"] = {"table_set_sha256": financial["table_set_sha256"]}
             if release.manifest.get("cmes"):
                 # Retain a narrow source marker, not the parent’s entire input inventory.
                 manifest["cmes"] = {
@@ -283,10 +334,13 @@ def export_sample(release_root, destination, *, securities, start, end, types=("
                     for key in ("source", "mapping_version", "mapping_sha256")
                     if key in release.manifest["cmes"]
                 } or {"source": "cmes"}
+            if release.manifest.get("cmes_tables_contract") and any(
+                    e.get("kind") == "cmes_table" for e in evidence):
+                manifest["cmes_tables_contract"] = release.manifest["cmes_tables_contract"]
             if release.manifest.get("free_daily_updates"):
                 manifest["free_daily_updates"] = {
                     day: identity for day, identity in release.manifest["free_daily_updates"].items()
-                    if start <= day <= end
+                    if data_start <= day <= end
                 }
                 manifest["free_daily_contract"] = release.manifest.get("free_daily_contract", {})
             if membership_groups:
@@ -300,7 +354,7 @@ def export_sample(release_root, destination, *, securities, start, end, types=("
             pointer = writer.publish(manifest, expected_parent=None)
             if facts_kinds:
                 staged = MarketRelease(stage, 1, expected_manifest_sha256=pointer["sha256"])
-                published, counts = _scheduled_sample(release, writer, staged, start, end, securities, facts_kinds)
+                published, counts = _scheduled_sample(release, writer, staged, data_start, end, securities, facts_kinds)
                 by_table["scheduled_facts"] = {k: counts.get(k, 0) for k in facts_kinds}
                 if published is not None:
                     pointer = writer.publish(published, expected_parent=staged.release_id,

@@ -1222,3 +1222,24 @@ def test_partial_1_bar_published_then_cmes_completed_to_240_bars_end_to_end(tmp_
     # Historical R2 remains immutable (1 Sina bar on 2026-10-26)!
     assert len(MarketRelease(market_root, 2).read("bars_1m", "600000.XSHG", "2026-10-26T00:00:00+08:00", "2026-10-26T23:59:59+08:00", series_id=6)) == 1
 
+
+
+def test_setup_generates_report_configuration_by_default(tmp_path):
+    script = Path(__file__).parents[2] / "scripts" / "setup_scheduled_collection.py"
+    spec = importlib.util.spec_from_file_location("setup_collector_defaults", script)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    sdk = tmp_path / "sdk"
+    sdk.mkdir()
+    options = dict(updater_root=tmp_path / "inc", sdk_path=sdk, release_root=tmp_path / "release",
+                   market_python=sys.executable, output_plist_dir=tmp_path / "plists")
+    result = mod.setup_collection(**options)
+    config = Path(result["collection_monitor_config"])
+    assert json.loads(config.read_bytes())["release_root"] == str(tmp_path / "release")
+    assert "collection_monitor" in result["plists"]
+    from plistlib import loads
+    facts = loads(Path(result["plists"]["scheduled_facts"]).read_bytes())
+    assert "--due" in facts["ProgramArguments"] and facts["StartInterval"] == 900
+    config.write_text('{"custom": true}')
+    mod.setup_collection(**options)
+    assert json.loads(config.read_bytes()) == {"custom": True}

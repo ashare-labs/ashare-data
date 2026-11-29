@@ -18,7 +18,7 @@
    - 已由正式库 CMES `bars_1m`（`series_id=7`）实际覆盖的 `(证券, 交易日)` 自动标记为 `baseline_covered`，不重复抓取。
    - 若配置 `--cmes-raw-root`，扫描 `packages/new_stock_minutes`、`packages/split_daily` 与 `packages/a_stock_1min`（含 `by-year/<年份>` 目录）补齐缺口；跨多日的原始包按文件内实际日期集合缓存，逐日调用不会漏扫后续日期；分钟线严格校验 240 根常规时段分钟网格，不足 240 根时诚实标记为 `partial` 而非 `complete`。
    - 新浪 1 分钟滚动窗口（`series_id=6`，`datalen=1970`）覆盖的近期交易日全量入库；超出滚动窗口且无 CMES 原始包可补的历史交易日显式记录为 `window_expired`，绝不伪造或插值分钟线；若后续补充了较早日期的分钟线，`publish` 支持在已有区间前或区间中间切分合并并发布，下游可立即读回。
-   - 最近可回溯交易日的残缺、尚未返回或异常分钟线，随收盘采集和晚间任务补试；同一批次每个证券共用一次滚动响应。已有正式库完整日不重复抓取。新浪不可用或返回不全时，可使用东方财富原始分时作为整日备用（`series_id=8`，成交量从手换算为股，成交额为元）；只有 240 个常规分钟全部具有有效原始 OHLC 才采用。不开造旧日零开盘价，不拼接不同源的分钟，原新浪部分数据仍可按 `source="sina"` 查询。
+   - 最近可回溯交易日的残缺、尚未返回或异常分钟线，随收盘采集和晚间任务补试；同一批次每个证券共用一次滚动响应。已有正式库完整日不重复抓取。新浪不可用或返回不全时，可使用东方财富原始分时作为整日备用（`series_id=12`，成交量从手换算为股，成交额为元）；只有 240 个常规分钟全部具有有效原始 OHLC 才采用。不开造旧日零开盘价，不拼接不同源的分钟，原新浪部分数据仍可按 `source="sina"` 查询。
    - 可随时通过 `ashare-data daily-update gaps --root <updater_root>` 查看日线/分钟线覆盖与 `window_expired` 缺口明细。
 3. **两阶段日常定时与原子发布**：
    - **交易日 16:10（`--phase close`）**：收盘后立即冻结当日可用的全市场代码表，优先将新浪原始 1 分钟滚动窗口落盘；若当日名单源不可用，按正式库与最近一次名单暂采并标明覆盖待核，不因此错过补采窗口。休市日跳过，CMES 离线补包扫描放在晚间。
@@ -48,14 +48,16 @@
   `ashare-data daily-update configure --root <updater> --benchmarks 000300.XSHG 000905.XSHG`
   接上。指数日线在盘后任务中补采，沿同一个市场版本发布。可单独使用
   `daily-update run --root <updater> --due --phase benchmark --publish-if-mounted`
-  恢复指数缺口。指数价格的单位是点，不把来源的指数成交量当作股票股数。
+  恢复指数缺口。自动补采只覆盖配置的 `retry_window_days`，更早的历史日期需单独补档。
+  指数价格的单位是点，不把来源的指数成交量当作股票股数；没有可用成交量或成交额时返回缺失值。
 - **监控**：盘后任务输出 `market-evening-latest.json`，区分运行中、成功、失败、中断和未挂载待发布。
-  `setup_scheduled_collection.py --monitor-config <json>` 会生成独立 5 分钟监控任务，
-  产出 `<updater>/collection-status.json`。A 宽通过 `ASHARE_COLLECTION_STATUS_PATH`
-  读取这份报告，QuantWeb 在「数据」中展示。配置告警地址及外部失联心跳后再启用生产发送。
+  `setup_scheduled_collection.py` 默认生成独立 5 分钟监控任务，产出
+  `<updater>/collection-status.json`；可用 `--monitor-config <json>` 改用自定义监控配置。
+  将生成的报告路径填入 A 宽 product profile 的 `collection_status_path`，QuantWeb 在主导航「采集水位」展示。
 - **分类与公司事项**：调度器生成交易周内 18:00 的 `membership run`，与每天 22:00 的
-  `scheduled-facts run`。各自独立留存采集证据，通过现有市场版本发布锁写入；
-  未成功的来源或未披露的事实不会被写成已覆盖。财报采集包括周末披露。
+  `scheduled-facts run`。各自留存采集证据，通过现有市场版本发布锁写入；
+  发布锁忙或掉盘时不丢记录，定时检查补发。财报任务可补最近 3 日；成分补发保留实际采集日，
+  不把次日现抓名单倒填至昨日。未成功的来源或未披露的事实不会被写成已覆盖；财报采集包括周末披露。
 - **盘后分钟线**：保留先采再发的两段式，近期缺口在可回溯窗口内补抓；备用源只能用
   独立、完整的一天补缺，不拼接不同来源的分时价格。超过窗口且无可靠离线文件则保留缺口。
 - **离线补包、Air 样本**：见 [离线行情补包与开发样本](offline-market-tools.md)。

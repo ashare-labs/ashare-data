@@ -7,12 +7,13 @@ import json
 from pathlib import Path
 import re
 
+from ashare_data.core.model import DataError
 from ashare_data.providers.free_updates.free_update_current_members import sw_members
 from ashare_data.providers.free_updates.free_update_industry_directory import URL, parse
 from ashare_data.providers.free_updates.free_update_reference import collect_index_components
 from ashare_data.providers.free_updates.free_update_worker import Capture
 from ashare_data.storage.market_release import atomic_write, canonical
-from ashare_data.storage.membership_release import TZ, day, timestamp, validate
+from ashare_data.storage.membership_release import TZ, day, member_rows, member_security, timestamp, validate
 
 BENCHMARKS = {"000300": 300, "000905": 500}
 SW_MARKETS = {"SH": "XSHG", "SZ": "XSHE", "BJ": "XBSE"}
@@ -38,7 +39,7 @@ def _csi(capture, code, expected):
         raise ValueError("CSI current workbook has multiple date labels")
     label = day(labels.pop())
     return [
-        {"security": r["成分券代码"] + "." + CSI_MARKETS[r["交易所"]], "name": r["成分券名称"]}
+        {"security": member_security(r["成分券代码"] + "." + CSI_MARKETS[r["交易所"]]), "name": r["成分券名称"]}
         for r in source
     ], expected, {"source_date_label": label, "kind": "official current workbook"}
 
@@ -48,7 +49,7 @@ def _industry(capture, group, level, directory):
     members = []
     for row in rows:
         symbol, exchange = row["股票代码"].split(".")
-        members.append({"security": symbol + "." + SW_MARKETS[exchange], "name": row["股票简称"]})
+        members.append({"security": member_security(symbol + "." + SW_MARKETS[exchange]), "name": row["股票简称"]})
     return members, directory["成份个数"], {
         "source_date_label": capture.dataset_metadata.get("source_page_date"),
         "industry_name": directory["行业名称"], "level": level,
@@ -66,12 +67,11 @@ def _capture(root, capture, kind, group, load, *, shared_receipts=()):
         rows, expected, source = load()
         event.update(status="received", members=sorted(rows, key=lambda m: m["security"]),
                      expected_count=expected, source=source)
-    except (ValueError, KeyError, OSError, RuntimeError) as exc:
+    except (DataError, ValueError, KeyError, OSError, RuntimeError) as exc:
         event["error"] = str(exc) or type(exc).__name__
     finally:
         event["available_at"] = event["observed_at"] = datetime.now(TZ).isoformat()
         event["receipts"] = [*shared_receipts, *capture.receipts[before:]]
-    from ashare_data.core.model import DataError
     try:
         if event["status"] == "received" and event["kind"] == "csi_index":
             if event["source"]["source_date_label"] > timestamp(event["observed_at"]).date().isoformat():
@@ -142,6 +142,7 @@ def collect(staging, *, benchmarks=None, industry_levels=(1,), industry_groups=N
 
     return {"captures": [{"path": str(path), "kind": event["kind"], "group": event["group"],
                           "status": event["status"], "members": len(event["members"]),
+                          "observed_day": timestamp(event["observed_at"]).date().isoformat(),
                           "error": event.get("error")} for path, event in captured],
             "discovery_errors": discovery_errors}
 
@@ -189,7 +190,7 @@ def verify_current(event, capture_root):
             raise ValueError("membership group absent from reviewed directory")
         rows, expected, meta = _industry(replay, group, level, directory)
     if replay.index != len(receipts) or expected != event["expected_count"] or meta != event["source"] or (
-        sorted(rows, key=lambda row: row["security"]) != event["members"]
+        member_rows(rows) != member_rows(event["members"])
     ):
         raise ValueError("staged membership differs from the captured source")
 
@@ -208,7 +209,7 @@ def stage_historical(staging, archive):
     if "/autofile/cons/" in evidence["archive_url"] or "legulegu.com/stockdata/" in evidence["archive_url"]:
         raise ValueError("current-only source cannot establish historical membership")
     event = {
-        "kind": value["kind"], "group": value["group"], "members": value["members"],
+        "kind": value["kind"], "group": value["group"], "members": member_rows(value["members"]),
         "historical": True, "status": "received", "available_at": value["published_at"],
         "effective_from": value["effective_from"], "effective_through": value["effective_through"],
         "observed_at": datetime.now(TZ).isoformat(), "expected_count": value["expected_count"],

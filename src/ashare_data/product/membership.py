@@ -3,7 +3,7 @@
 
 from ashare_data.core.model import require
 from ashare_data.storage.market_release import MarketRelease
-from ashare_data.storage.membership_release import CONTRACT, day, load_event, timestamp
+from ashare_data.storage.membership_release import CONTRACT, day, load_event, member_rows, member_security, timestamp
 
 
 class ReleasedMembership:
@@ -35,19 +35,21 @@ class ReleasedMembership:
         # A failed attempt is never interpreted as a carry-forward. A reviewed archive
         # can fill a failed day when the archived document itself was visible by as_of.
         captures = [row for row in visible if not row["historical"]]
-        last = max(captures, key=lambda row: timestamp(row["available_at"]), default=None)
+        last = max(captures, key=lambda row: (row["status"] == "received", timestamp(row["available_at"])), default=None)
         archives = [row for row in visible if row["historical"]]
         if (last is None or last["status"] == "failed") and archives:
             latest = max(timestamp(row["available_at"]) for row in archives)
             alternatives = [load_event(self.release, row) for row in archives
                             if timestamp(row["available_at"]) == latest]
-            if len({tuple(sorted(m["security"] for m in event["members"]))
+            if len({tuple(sorted(member_security(m["security"]) for m in event["members"]))
                     for event in alternatives}) != 1:
                 return {"kind": kind, "group": group, "date": date, "status": "conflicting_archives",
                         "members": [], **binding}
             last = max((row for row in archives if timestamp(row["available_at"]) == latest),
                        key=lambda row: timestamp(row["observed_at"]))
-        return {**load_event(self.release, last), "date": date, "snapshot_sha256": last["sha256"], **binding}
+        event = load_event(self.release, last)
+        return {**event, "members": member_rows(event["members"]), "date": date,
+                "snapshot_sha256": last["sha256"], **binding}
 
     def coverage(self, kind, group, *, days, end_of_day="23:59:59.999999+08:00"):
         """Return explicit day coverage, with the caller's official trading session list."""
@@ -58,6 +60,7 @@ class ReleasedMembership:
 
     def industries(self, security, *, date, as_of, groups):
         """Reverse point-in-time industry lookup over an explicit universe of groups."""
+        security = member_security(security)
         reports = [self.snapshot("sw_industry", group, date=date, as_of=as_of)
                    for group in sorted(set(groups))]
         return {

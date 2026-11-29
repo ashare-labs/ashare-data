@@ -35,6 +35,7 @@ def main(argv=None):
     export.add_argument("--start", required=True)
     export.add_argument("--end", required=True)
     export.add_argument("--types", nargs="+", choices=SAMPLE_TYPES, default=("bars_1d", "calendar"))
+    export.add_argument("--warmup-sessions", type=int, default=20, help="Previous formal trading sessions for daily bars (default 20)")
     export.add_argument("--membership-group", action="append", default=[],
                         help="Complete group: csi_index/000300 or sw_industry/801010.SI; repeatable")
     export.add_argument("--fact-kind", action="append",
@@ -46,7 +47,7 @@ def main(argv=None):
                 args.release_root, args.destination, securities=args.security, start=args.start,
                 end=args.end, types=args.types, release_id=args.release_id,
                 manifest_sha256=args.manifest_sha256, membership_groups=args.membership_group,
-                facts_kinds=args.fact_kind,
+                facts_kinds=args.fact_kind, warmup_sessions=args.warmup_sessions,
             )
         else:
             reserve = getattr(args, "free_reserve_gib", 0)

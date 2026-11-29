@@ -384,7 +384,7 @@ def metadata(store, parent, writer, days, digest, batch_id, *, compact_staging=T
             input_identity=offline_import,
             trade_dates=days,
             source="cmes",
-            mutation="append missing keys only",
+            mutation="append missing keys or replace a partial Sina day with a complete CMES day",
         )
         _insert_batch(db, batch_id, digest, parent.release_id + 1, contract)
         if store.db.execute("SELECT 1 FROM observations WHERE frequency='1m' LIMIT 1").fetchone():
@@ -478,6 +478,12 @@ def metadata(store, parent, writer, days, digest, batch_id, *, compact_staging=T
         selection["canonical_series"].append(6)
     if store.db.execute("SELECT 1 FROM observations WHERE source=? AND frequency='1m' LIMIT 1",
                         (EASTMONEY_MINUTE,)).fetchone():
+        prior = db.execute("SELECT body FROM series_contracts WHERE series_id=?", (EASTMONEY_SERIES,)).fetchone()
+        require(prior is None or (json.loads(prior[0]).get("source") == EASTMONEY_MINUTE
+                                  and json.loads(prior[0]).get("table") == "bars_1m"),
+                "INCREMENT_SERIES_CONFLICT", "Eastmoney minute series ID is assigned to a different contract")
+        require(selection["sources"].get(EASTMONEY_MINUTE, EASTMONEY_SERIES) == EASTMONEY_SERIES,
+                "INCREMENT_SERIES_CONFLICT", "Existing Eastmoney minute series needs explicit migration")
         db.execute(
             "INSERT OR IGNORE INTO series_contracts VALUES(?,?)",
             (EASTMONEY_SERIES, canonical(dict(
@@ -1129,11 +1135,32 @@ def publish_increment(
             pending_days = []
             day_digests = {}
             for day in candidate_days:
-                jobs = [
-                    r[0] for r in store.db.execute("SELECT state FROM jobs WHERE day=?", (day,))
-                ]
-                if not jobs or not all(s in FINAL_JOBS for s in jobs):
+                jobs = store.db.execute("SELECT kind,state FROM jobs WHERE day=?", (day,)).fetchall()
+                if not jobs:
                     continue
+                unfinished = {kind for kind, state in jobs if state not in FINAL_JOBS}
+                if unfinished:
+                    # If the minute feed failed, completed daily facts can still be released.
+                    # Never publish an empty result or a partially run ordinary collection.
+                    if (unfinished != {"minute"} or not store.db.execute(
+                            "SELECT 1 FROM jobs WHERE day=? AND kind='minute' AND state='failed' "
+                            "AND error='minute source unavailable' LIMIT 1", (day,)).fetchone()
+                            or not store.db.execute("SELECT 1 FROM observations WHERE trade_date=? "
+                                "AND frequency='1d' LIMIT 1", (day,)).fetchone()):
+                        continue
+                elif offline_import is None:
+                    minute_states = {r[0] for r in store.db.execute(
+                        "SELECT DISTINCT state FROM coverage WHERE day=? AND kind='minute'", (day,))}
+                    if (minute_states and minute_states <= {"empty_unknown", "not_yet_available",
+                                                            "source_unavailable", "quality_gap"}
+                            and not store.db.execute("SELECT 1 FROM observations WHERE trade_date=? LIMIT 1",
+                                                     (day,)).fetchone()
+                            and not store.db.execute("SELECT 1 FROM factors WHERE day=? LIMIT 1", (day,)).fetchone()
+                            and not store.db.execute("SELECT 1 FROM coverage WHERE day=? AND kind!='minute' "
+                                "AND state IN ('complete','baseline_covered','suspended','not_applicable') LIMIT 1",
+                                (day,)).fetchone()):
+                        # An empty body is not evidence of suspension or a new market product.
+                        continue
                 store.register_request_cache(day)
                 d = input_identity(store, day)
                 if published_map.get(day) != d:
@@ -1193,6 +1220,7 @@ def publish_increment(
                 }
                 ids = dict(store.db.execute("SELECT security,instrument_id FROM instruments"))
                 accepted_rows = {"bars_1d": [], "bars_1m": []}
+                repaired_gaps = []
                 adopted_days_by_table = {"bars_1d": set(), "bars_1m": set()}
                 evict_days = set()
                 placeholders = ",".join("?" for _ in pending_days)
@@ -1226,8 +1254,10 @@ def publish_increment(
                         existing_series = observed["series_by_key"].get(
                             (table, instrument_id, day), set()
                         )
-                        replace_partial = offline_import is None and _replace_partial_minute(
+                        replace_partial = _replace_partial_minute(
                             observed, instrument_id, day, series, existing_series, day_accepted)
+                        if offline_import is not None:
+                            replace_partial = replace_partial and _regular_minute_count(day_accepted, day) == 240
                         if replace_partial and series == 7:
                             evict_days.add(("bars_1m", 6, instrument_id, day))
                         elif existing_series and series not in existing_series and not replace_partial:
@@ -1241,7 +1271,7 @@ def publish_increment(
                                 security,
                                 day if table == "bars_1d" else day + "T00:00:00+08:00",
                                 day if table == "bars_1d" else day + "T23:59:59+08:00",
-                                series_id=series,
+                                series_id=series, reader=c,
                             )
                             from decimal import Decimal
 
@@ -1265,6 +1295,16 @@ def publish_increment(
                                 else:
                                     filtered.append(row)
                             day_accepted = filtered
+                        if offline_import and day_accepted:
+                            kind = "daily" if frequency == "1d" else "minute"
+                            prior = meta.execute("SELECT state FROM increment_coverage "
+                                "WHERE day=? AND kind=? AND security=?", (day, kind, security)).fetchone()
+                            digest = parent.manifest.get("free_daily_updates", {}).get(day)
+                            previous_count = observed["regular_1m_by_series"].get((instrument_id, day, series), 0)
+                            if (prior and prior[0] not in COMPLETE_COVERAGE and digest and
+                                (kind == "daily" or previous_count + _regular_minute_count(day_accepted, day) == 240)):
+                                repaired_gaps.append(dict(day=day, kind=kind, security=security,
+                                                          previous_state=prior[0], collection_digest=digest))
                         for row in day_accepted:
                             accepted_rows[table].append(
                                 dict(
@@ -1422,7 +1462,8 @@ def publish_increment(
                 manifest["input_dispositions"]["offline_" + batch_digest] = dict(counts)
                 manifest["offline_bar_imports"] = {
                     **parent.manifest.get("offline_bar_imports", {}),
-                    offline_import: dict(trade_dates=pending_days, added_rows=counts["adopted"]),
+                    offline_import: dict(trade_dates=pending_days, added_rows=counts["adopted"],
+                                         repaired_gaps=repaired_gaps),
                 }
             writer.publish(
                 manifest,

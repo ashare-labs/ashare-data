@@ -126,7 +126,8 @@ def formal_summary(release, feeds):
             continue
         kind, group = item.get("kind"), item.get("group")
         day_groups = membership_days[kind][stamp.astimezone(CHINA).date().isoformat()]
-        if group not in day_groups or stamp > day_groups[group][0]:
+        prior = day_groups.get(group)
+        if prior is None or (item["status"] == "received", stamp) > (prior[1] == "received", prior[0]):
             day_groups[group] = (stamp, item["status"])
     facts = release.manifest.get("scheduled_facts", {}).get("layers", [])
     for feed in feeds:
@@ -179,12 +180,21 @@ def formal_summary(release, feeds):
             date_error = True
         results[feed["id"]] = {"latest": latest, "securities": per_security,
                                "date_error": date_error, "membership": member_coverage}
+    repairs = defaultdict(lambda: defaultdict(set))
+    updates = release.manifest.get("free_daily_updates", {})
+    for imported in release.manifest.get("offline_bar_imports", {}).values():
+        for repair in imported.get("repaired_gaps", []):
+            day, kind, security = (repair.get(field) for field in ("day", "kind", "security"))
+            if updates.get(day) and updates[day] == repair.get("collection_digest") and kind and security:
+                repairs[day][kind].add(security)
     days = calendar(release)
     return {
         "release": {"id": release.release_id, "sha256": release.sha256},
         "metadata": str(release.metadata_path.relative_to(release.root)),
         "watermarks": results,
         "latest_summary": release.manifest.get("free_daily_coverage", {}),
+        "repaired_scopes": {day: {kind: len(scopes) for kind, scopes in kinds.items()}
+                            for day, kinds in repairs.items()},
         "sessions": sorted(day for day, opened in days.items() if opened),
         "closed": sorted(day for day, opened in days.items() if not opened),
     }
@@ -199,14 +209,14 @@ def load_formal(root, feeds, cache_path):
     try:
         cache = read(cache_path)
         saved = cache["formal"]
-        if cache["feeds"] == feeds and saved["release"] == key:
+        if cache.get("revision") == 2 and cache["feeds"] == feeds and saved["release"] == key:
             (root / saved["metadata"]).stat()
             return saved
     except (OSError, ValueError, KeyError):
         pass
     release = MarketRelease(root, key["id"], expected_manifest_sha256=key["sha256"])
     result = formal_summary(release, feeds)
-    save(cache_path, {"formal": result, "feeds": feeds})
+    save(cache_path, {"formal": result, "feeds": feeds, "revision": 2})
     return result
 
 
@@ -257,7 +267,8 @@ def facts_run(path):
     when = datetime.fromtimestamp(Path(path).stat().st_mtime, CHINA)
     failed = result.get("disclosure_discovery", {}).get("state") == "error"
     pending = sum(result.get("pending", {}).values())
-    return {"actual_run_at": when.isoformat(),
+    return {"actual_run_at": result.get("actual_run_at") or when.isoformat(),
+            "report_day": result.get("date"),
             "status": "failed" if failed else "deferred" if pending else "succeeded",
             "health": {"incomplete_count": pending, "errored_count": int(failed)}}
 
@@ -298,7 +309,7 @@ def run_view(job, item_name, day, now):
     if job.get("active") or job.get("status") == "running":
         state = "running"
     elif at and at.astimezone(CHINA) <= now:
-        report_day = at.astimezone(CHINA).date().isoformat()
+        report_day = iso_date(job.get("report_day")) or at.astimezone(CHINA).date().isoformat()
         item = (job.get("items") or {}).get(item_name, {}) if item_name else {}
         item_day = item.get("day") or ""
         health = job.get("health") or {}
@@ -328,8 +339,9 @@ def unresolved(formal, feed, expected):
         return evidence["expected"], evidence["missing"]
     coverage = formal["latest_summary"].get(expected, {})
     by_kind = coverage.get("kinds", {}).get(feed.get("coverage_kind"), {})
+    repaired = formal.get("repaired_scopes", {}).get(expected, {}).get(feed.get("coverage_kind"), 0)
     if type(by_kind.get("expected")) is int and type(by_kind.get("missing")) is int:
-        return by_kind["expected"], by_kind["missing"]
+        return by_kind["expected"], max(0, by_kind["missing"] - repaired)
     if per_security:
         # Descriptor end dates can prove a missing latest session but cannot
         # certify holes in earlier ranges.
@@ -346,9 +358,9 @@ def unresolved(formal, feed, expected):
     not_due = states.get("suspended", 0) + states.get("not_applicable", 0)
     if feed.get("coverage_kind") == "factor":
         not_due += states.get("no_factor_event", 0)
-    return scope_count - not_due, scope_count - sum(
+    return scope_count - not_due, max(0, scope_count - repaired - sum(
         count for state, count in states.items() if state in COMPLETE_COVERAGE
-    )
+    ))
 
 
 def evaluate(config, formal, jobs, now, *, storage_error=False):
@@ -463,6 +475,11 @@ def monitor(config, *, report_path, now=None, alert_url=None, heartbeat_url=None
             # A dropped disk hides earlier feed findings; it doesn't resolve them.
             current = {**{key: value for key, value in previous.items()
                           if not key.startswith(("formal:", "job:"))}, **current}
+        # A retry running in the background is not evidence that its earlier failure resolved.
+        running = {x["id"] for x in result["data"] if x["last_run_status"] == "running"}
+        active_jobs = {"job:" + x["id"] + ":failed" for x in result["jobs"] if x["state"] == "running"}
+        current = {**{key: value for key, value in previous.items()
+                      if key in active_jobs or key.rpartition(":")[0] in running}, **current}
         opened = {key: text for key, text in current.items() if key not in previous}
         recovered = {key: text for key, text in previous.items() if key not in current}
         if opened or recovered:

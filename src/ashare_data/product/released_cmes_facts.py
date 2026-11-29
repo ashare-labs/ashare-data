@@ -82,7 +82,7 @@ def _statement():
         "documents": [{"label": label, "sha256": sha, "line": line}
                       for label, sha, line in _DOCUMENTS],
         "negative_rule": "Exact provider venue code absent from same-source date snapshot defaults to False",
-        "missing_day_rule": "default False when absent",
+        "missing_day_rule": "unknown without a provider snapshot for the date",
         "intraday_effective_time": "unknown", "historical_pit": False,
     }
 
@@ -166,6 +166,7 @@ class ReleasedCmesFacts:
         self._company_files = cached_files
         self._proof = None
         self._tables_cache = None
+        self._st_days = None
         self._identity_cache = {}
 
     def _fresh(self):
@@ -361,7 +362,7 @@ class ReleasedCmesFacts:
         return deepcopy(self._proof)
 
     def st_status(self, security, day):
-        """Derive code/day ST membership from cmes_st table, defaulting to False when absent."""
+        """Derive code/day ST membership from cmes_st table, using only observed snapshot dates."""
         day = _day(day)
         value = dict(self._base(security, "is_st"), date=day, rule=ST_RULE)
         require(type(security) is str, "CMES_FACT_SECURITY", "Use one canonical venue security code")
@@ -393,6 +394,16 @@ class ReleasedCmesFacts:
                         (security, day),
                     )
                 ]
+            if not rows:
+                if self._st_days is None:
+                    dates = ("sample_st_snapshot_dates" if "sample_st_snapshot_dates" in self._db_tables(db)
+                             else "cmes_st")
+                    self._st_days = ({r[0] for r in db.execute(f"SELECT DISTINCT trade_date FROM {dates}")}
+                                     if dates in self._db_tables(db) else set())
+                if day not in self._st_days:
+                    result = dict(value, reason="st_snapshot_missing")
+                    _cache_put(_st_cache, cache_key, result, 16384)
+                    return result
             require(len(rows) < 100, "CMES_FACT_BOUND", "ST date snapshot exceeds reviewed code bound")
             require(len({r["security"] for r in rows}) == len(rows),
                     "CMES_FACT_CONFLICT", "ST date snapshot has conflicting memberships")

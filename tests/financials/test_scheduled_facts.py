@@ -184,3 +184,90 @@ def test_baostock_payment_is_explicit_and_both_clocks_are_retained():
     assert fact["effective_date"] == "2026-10-26"
     assert json.loads(fact["body"])["fields"]["payment_date"] == "2026-10-27"
     assert datetime.fromisoformat(fact["observed_at"]).tzinfo == timezone.utc
+
+
+def test_due_recovers_recent_deferred_publication_without_future_run(tmp_path):
+    from ashare_data.cli.scheduled_facts import SHANGHAI, due_days, run
+    stage = tmp_path / "facts"
+    evening = datetime(2026, 11, 27, 22, 5, tzinfo=SHANGHAI)
+    assert list(due_days(stage, evening)) == ["2026-11-27"]
+    result = run(tmp_path / "disk-unmounted", tmp_path / "updater", stage, "2026-11-27")
+    assert result["publication_state"] == "waiting_for_market"
+    overnight = datetime(2026, 11, 28, 1, 5, tzinfo=SHANGHAI)
+    assert list(due_days(stage, overnight)) == ["2026-11-27"]
+    assert not (tmp_path / "disk-unmounted").exists()
+    assert (stage / "2026-11-27" / "result.json").is_file()
+
+
+def _sina_html(tables):
+    return ('<script>var page_symbol="sh600900";</script>' + ''.join(
+        '<table id="' + name + '">' + ''.join('<tr>' + ''.join('<td>' + cell + '</td>'
+        for cell in cells) + '</tr>' for cells in rows) + '</table>' for name, rows in tables
+    )).encode("gb18030")
+
+
+def test_rotation_event_supplements_from_actual_provider_fields_and_reconciles(market):
+    # A 550-day rotation finds a prior-year mixed distribution, without a current-day factor/notice.
+    ex, record, implemented, planned = "2025-10-27", "2025-10-24", "2025-10-21", "2025-04-01"
+    fields = dict(ex_date=ex, record_date=record, announcement_date=implemented,
+                  cash_per_share="0.187", capitalization_share_ratio="0.4", bonus_share_ratio="0")
+    summary = row("distribution", S, "distribution|" + ex + "|" + record, ex, NOW, "sina_actions", HASH,
+                  dict(type="distribution", fields=fields, cash_basis="gross_pre_tax_per_old_eligible_share",
+                       currency="CNY", source_status="实施", native_fields=[]))
+    assert src.dividend_requests("2026-11-29", [], [summary]) == {S: {"2025"}}
+    native = dict(code="sh.600900", dividOperateDate=ex, dividRegistDate=record,
+                  dividPlanAnnounceDate=planned, dividPlanDate=implemented,
+                  dividPayDate="2025-10-30", dividStockMarketDate="2025-10-29",
+                  dividCashPsBeforeTax="0.187", dividReserveToStockPs="0.4", dividStocksPs="0")
+    batch = dict(status="ok", fields=list(native), rows=[native], observed_at=NOW,
+                 request=dict(method="query_dividend_data", params=dict(code="sh.600900", year="2025", yearType="operate")),
+                 capture_sha256=HASH)
+    [bao], gap = src.bao_distribution_rows(batch, S, "2025")
+    assert not gap
+    body = json.loads(bao["body"])
+    assert (body["fields"]["announcement_date"], body["fields"]["plan_announcement_date"]) == (implemented, planned)
+    assert not body["fields"].get("share_credit_date")
+    # Old immutable receipts can coexist with a corrected replay, from the same raw source.
+    body["fields"].pop("plan_announcement_date")
+    body["fields"]["announcement_date"] = planned
+    old = row("distribution", S, bao["key"], ex, NOW, "baostock", HASH, body)
+    class BothDates:
+        def get(self, url, referer):
+            assert url.endswith("stockid=600900&type=1&end_date=" + implemented)
+            return _sina_html([("sharebonusdetail", [
+                ["转增比例（10转增）", "4.0"], ["送股比例（10送）", "0"], ["登记日", record],
+                ["除息日", ex], ["上市日", "2025-10-29"], ["红利/配股起始日（送、转股到账日）", "2025-10-28"]])]), [
+                    dict(sha256=HASH, received_at=NOW)]
+    details, gaps = src.collect_share_credits([summary], BothDates())
+    assert not gaps and len(details) == 1
+    publish(market, [old, summary])
+    publish(market, [bao, *details])
+    release = MarketRelease(market)
+    refs = ReleasedReferences(release.receipt(), release.receipt(), release=release)
+    try:
+        [event] = ReleasedCorporateView(refs, [S], ex, ex).events([S], start=ex, end=ex)["rows"]
+        assert not event["conflicts"]
+        assert {k: event["fields"][k]["value"] for k in ("announcement_date", "plan_announcement_date",
+            "share_credit_date", "new_shares_tradable_date", "payment_date")} == dict(
+                announcement_date=implemented, plan_announcement_date=planned, share_credit_date="2025-10-28",
+                new_shares_tradable_date="2025-10-29", payment_date="2025-10-30")
+    finally:
+        refs.close()
+
+
+@pytest.mark.parametrize("second, complete", [(["暂无配股数据"], True), ([], False)])
+def test_only_two_explicit_empty_action_tables_clear_pending(tmp_path, second, complete):
+    root, day = tmp_path / "sina", "2026-10-26"
+    src.prepare_sina(root, day, [S], lookback_days=550, families_by_security={S: ["sina_actions"]})
+    _, spec, [task] = e.load_batch(root)
+    table_2 = [["配股方案(每10股配股股数)", "基准股本(股)"]] + ([second] if second else [])
+    raw = _sina_html([("sharebonus_1", [["分红方案(每10股)", "派息(税前)(元)"], ["暂无分红数据"]]),
+                      ("sharebonus_2", table_2)])
+    sha = e.digest(raw)
+    receipt = dict(task_id=task["id"], attempts=[dict(response_sha256=sha)], observed_at=NOW,
+                   raw=e.artifact(root, "raw/test.gz", gzip.compress(raw)))
+    e.normalize_saved(root, spec, task, receipt, raw)
+    e.atomic(root / "receipts" / (task["id"] + ".json"), e.encoded(receipt))
+    [coverage], gaps = src.sina_observations(root, day)
+    assert (not gaps) == complete
+    assert json.loads(coverage["body"])["state"] == ("provider_reported_empty" if complete else "empty_unknown")

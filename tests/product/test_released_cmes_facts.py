@@ -119,9 +119,9 @@ def test_positive_negative_are_separate_derived_facts_and_raw_nulls_stay_null(re
 
 
 @pytest.mark.parametrize("day", ["2000-12-29", "2026-10-23", "2026-10-21"])
-def test_absence_defaults_to_non_st(released, day):
+def test_missing_date_snapshot_is_unknown(released, day):
     result = facts.ReleasedCmesFacts(released()).st_status(SID, day)
-    assert result["value"] is False and result["status"] == "derived"
+    assert result["value"] is None and result["reason"] == "st_snapshot_missing"
 
 
 @pytest.mark.parametrize("security", ["900901.XSHG", "000300.XSHG", "200001.XSHE", "SH.600000", "HK.00700"])

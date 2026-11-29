@@ -152,3 +152,50 @@ def test_verified_holiday_is_not_a_missed_run_and_stalled_job_faults(tmp_path):
     assert load_jobs(job, now)["market"]["status"] == "failed"
     job["market"]["run_timeout_seconds"] = 600
     assert load_jobs(job, now)["market"]["status"] == "running"
+
+
+def test_running_retry_does_not_resolve_previous_alert(tmp_path):
+    config = configuration(tmp_path)
+    formal_sample(tmp_path / "formal")
+    lock = tmp_path / "retry.lock"
+    source = tmp_path / "latest.json"
+    config["jobs"]["registry"] = {"report": str(source), "lock": str(lock)}
+    save(source, {"actual_run_at": "2024-01-03T22:30:00+08:00", "status": "failed",
+                  "items": {"filings": {"day": "2024-01-03", "error": "source unavailable"}}})
+    notices = []
+    options = dict(report_path=tmp_path / "report.json", now=at("2024-01-03"), alert_url="test",
+                   send=lambda _, payload: notices.append(payload))
+    monitor(config, **options)
+    assert "filing:failed" in notices[-1]["opened"]
+    with lock.open("a+") as stream:
+        fcntl.flock(stream, fcntl.LOCK_EX)
+        result, _ = monitor(config, **options)
+        assert result["data"][-1]["status"] == "running"
+        assert len(notices) == 1
+    save(source, {"actual_run_at": "2024-01-03T22:55:00+08:00",
+                  "items": {"filings": {"day": "2024-01-03", "complete": True}}})
+    monitor(config, **options)
+    assert "filing:failed" in notices[-1]["recovered"]
+
+
+def test_offline_repair_counts_only_same_receipt_and_distinct_scopes(tmp_path):
+    from ashare_data.product.collection_status import formal_summary, unresolved
+    from ashare_data.storage.market_release import MarketRelease
+
+    formal_root = tmp_path / "formal"
+    formal_sample(formal_root)
+    parent = MarketRelease(formal_root)
+    day = "2024-01-02"
+    repair = dict(day=day, kind="daily", security="600000.XSHG", collection_digest="active")
+    body = dict(parent.manifest)
+    body["free_daily_updates"] = {day: "active"}
+    body["offline_bar_imports"] = {
+        "first": {"repaired_gaps": [repair, dict(repair, security="000001.XSHE", collection_digest="stale")]},
+        "second": {"repaired_gaps": [repair]},
+    }
+    with ReleaseWriter(formal_root, free_reserve_bytes=0) as writer:
+        writer.publish(body, expected_parent=parent.release_id, verify_unchanged=False)
+    feeds = configuration(tmp_path)["feeds"]
+    snapshot = formal_summary(MarketRelease(formal_root), feeds)
+    assert snapshot["repaired_scopes"] == {day: {"daily": 1}}
+    assert unresolved(snapshot, feeds[0], day) == (4, 0)

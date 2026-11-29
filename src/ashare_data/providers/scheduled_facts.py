@@ -94,7 +94,7 @@ def sina_observations(root, day):
         # Parse retained originals with the existing reviewed source adapter rather than trust
         # detached normalized bytes. In particular don't attach an older capture timestamp.
         parser = e.parse_financial if task["kind"] in FAMILIES[:3] else e.parse_reference
-        originals, _ = parser(raw, task, manifest["target_start"], manifest["target_end"])
+        originals, coverage = parser(raw, task, manifest["target_start"], manifest["target_end"])
         verified = [dict(v, observed_at=observed, response_sha256=sha) for v in originals]
         if verified != parsed:
             raise ValueError("Sina normalized receipt is inconsistent with retained originals")
@@ -116,9 +116,17 @@ def sina_observations(root, day):
                 key = "|".join([item["type"], dates["ex_date"], dates.get("record_date") or "unknown"])
                 records.append(row("distribution", security, key, dates["ex_date"],
                                    observed, "sina_actions", sha, item))
+        state = receipt["state"]
+        if state == "empty_unknown" and task["kind"] == "sina_actions" and not parsed:
+            tables = coverage.get("table_states") or {}
+            if (coverage == receipt["coverage"] and coverage.get("source_status") == "parsed_provider_tables"
+                    and all(tables.get(name, {}).get("state") == "provider_no_rows_reported"
+                            and tables[name].get("explicit_empty_marker") is True
+                            for name in ("sharebonus_1", "sharebonus_2"))):
+                state = "provider_reported_empty"
         records.append(row("coverage", security, task["kind"], day, observed, "sina", sha,
-                           dict(state=receipt["state"], source_scope=receipt["coverage"])))
-        if receipt["state"] != "complete":
+                           dict(state=state, source_scope=receipt["coverage"])))
+        if state not in {"complete", "provider_reported_empty"}:
             gaps.append(dict(task=task["id"], state=receipt["state"]))
     return records, gaps
 
@@ -301,7 +309,8 @@ def bao_distribution_rows(batch, security, year):
             raise ValueError("Invalid dividend date sequence")
         fields = dict(
             ex_date=ex_date, record_date=record_date, payment_date=pay_date,
-            announcement_date=optional_day(native.get("dividPlanAnnounceDate")),
+            plan_announcement_date=optional_day(native.get("dividPlanAnnounceDate")),
+            announcement_date=optional_day(native.get("dividPlanDate")),
             new_shares_tradable_date=optional_day(native.get("dividStockMarketDate")),
         )
         for dst, src in (("cash_per_share", "dividCashPsBeforeTax"),
@@ -321,6 +330,56 @@ def bao_distribution_rows(batch, security, year):
     return result, None
 
 
+def dividend_requests(day, urgent, records):
+    years = {day[:4]}
+    if day[5:7] == "01":
+        years.add(str(int(day[:4]) - 1))
+    requests = {security: set(years) for security in urgent}
+    for item in records:
+        if item["kind"] == "distribution":
+            fields = json.loads(item["body"])["fields"]
+            if not fields.get("payment_date") and Decimal(fields.get("cash_per_share") or "0") > 0:
+                requests.setdefault(item["security"], set()).add(item["effective_date"][:4])
+    return requests
+
+
+def collect_share_credits(records, http):
+    """Only the source's explicitly labelled stock credit date establishes receipt."""
+    from urllib.parse import urlencode
+    from ashare_data.corporate_actions.sources import parse_sina_action_detail
+    from ashare_data.providers.daily_sources import SourceUnavailable
+
+    details, gaps, candidates = [], [], {}
+    for item in records:
+        if item["kind"] != "distribution" or item["source"] not in {"sina_actions", "baostock"}:
+            continue
+        fields = json.loads(item["body"])["fields"]
+        if any(Decimal(fields.get(k) or "0") > 0 for k in ("bonus_share_ratio", "capitalization_share_ratio")):
+            key = (item["security"], item["key"])
+            if key not in candidates or (not candidates[key][1].get("announcement_date") and fields.get("announcement_date")):
+                candidates[key] = (item, fields)
+    for item, fields in candidates.values():
+        sid = item["security"]
+        try:
+            if not fields.get("announcement_date"):
+                raise ValueError("Implementation announcement date unavailable")
+            query = urlencode(dict(stockid=sid[:6], type=1, end_date=fields["announcement_date"]))
+            raw, receipts = http.get("https://vip.stock.finance.sina.com.cn/corp/view/vISSUE_ShareBonusDetail.php?"
+                                     + query, "https://finance.sina.com.cn/")
+            [detail] = parse_sina_action_detail(raw, sid)["actions"]
+            data = detail["fields"]
+            if (data["ex_date"] != fields["ex_date"] or data["record_date"] != fields.get("record_date")
+                    or not data["share_credit_date"]):
+                raise ValueError("No matching explicit stock credit date")
+            receipt = receipts[-1]
+            details.append(row("distribution", sid, item["key"], data["ex_date"], receipt["received_at"],
+                               "sina_action_detail", receipt["sha256"], detail))
+        except (SourceUnavailable, OSError, ValueError, KeyError, ArithmeticError) as exc:
+            gaps.append(dict(task="sina_action_detail", security=sid, state="share_credit_unavailable",
+                             ex_date=item["effective_date"], reason=str(exc)))
+    return details, gaps
+
+
 def collect_bao_distributions(updater, batch_root, day, securities):
     """Reuse dated receipts across retries; no login/API key; failures stay unresolved."""
     from ashare_data.providers.baostock_receipt.baostock_daily import DailySession
@@ -336,10 +395,8 @@ def collect_bao_distributions(updater, batch_root, day, securities):
     settings = json.loads(config.read_bytes())
     index_path = batch_root / "dividend-index.json"
     index = json.loads(index_path.read_bytes()) if index_path.is_file() else {}
-    years = [day[:4]]
-    if day[5:7] == "01":
-        years.insert(0, str(int(day[:4])-1))
-    pending = [(s, y) for s in sorted(securities) for y in years
+    requests = securities if isinstance(securities, dict) else dividend_requests(day, securities, ())
+    pending = [(s, y) for s in sorted(requests) for y in sorted(requests[s])
                if index.get(s + ":" + y, {}).get("status") != "ok"]
     gaps = []
     if pending:
@@ -357,8 +414,8 @@ def collect_bao_distributions(updater, batch_root, day, securities):
         except (OSError, ValueError, RuntimeError, KeyError) as exc:
             gaps.append(dict(task="query_dividend_data", state="session_failed", reason=str(exc)))
     results = []
-    for security in sorted(securities):
-        for year in years:
+    for security in sorted(requests):
+        for year in sorted(requests[security]):
             item = index.get(security + ":" + year)
             if not item:
                 gaps.append(dict(task="query_dividend_data", security=security, state="not_attempted"))

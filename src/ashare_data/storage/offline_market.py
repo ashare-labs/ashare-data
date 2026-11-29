@@ -13,7 +13,7 @@ from ashare_data.providers import cmes
 from ashare_data.providers.daily_sources import session_labels
 from ashare_data.storage.daily_increment import IncrementStore, initialize
 from ashare_data.storage.increment_release import _norm_bar_key, publish_increment
-from ashare_data.storage.market_release import FIELDS, MarketRelease, canonical
+from ashare_data.storage.market_release import FIELDS, MarketRelease, canonical, connection
 
 SCHEMA = "ad-offline-bar-dropbox.v1"
 PROFILES = {
@@ -88,6 +88,7 @@ def _load(store, release, imports, encoding, start, end, securities):
             frequency = "1m" if profile.startswith("minute-") else "1d"
             kind = "minute" if frequency == "1m" else "daily"
             package_dates, package_count = set(), 0
+            planned = set()
             for row in cmes.bar_rows(path, profile=profile, encoding=encoding, securities=securities):
                 d = row.get("trade_date")
                 if d and ((start and d < start) or (end and d > end)):
@@ -99,21 +100,19 @@ def _load(store, release, imports, encoding, start, end, securities):
                     candidate_dates.add(d)
                     package_dates.add(d)
                 known = release.instruments.get(security, {})
-                if row["disposition"] != "adopted" or known.get("asset_class", "equity") != "equity":
+                if row["disposition"] != "adopted" or known.get("asset_class") != "equity":
                     counts["invalid_rows"] += 1
                     continue
-                if not store.db.execute("SELECT 1 FROM instruments WHERE security=?", (security,)).fetchone():
-                    store.instrument(security, body={"source": "cmes_offline", "asset_id": asset_id})
                 status = store.observe("cmes", frequency, security, d, row, asset_id, row["source_row"],
                                        asset["observed_at"])
                 counts["equal_package_rows"] += status["duplicate"]
                 if status["added"]:
                     store.db.execute("INSERT INTO offline_source_rows VALUES(last_insert_rowid(),?)",
                                      (row["source_member"],))
-                store.db.execute("INSERT OR IGNORE INTO scopes VALUES(?,?,'expected','cmes_offline')",
-                                 (d, security))
-                store.db.execute("INSERT OR IGNORE INTO jobs(day,security,kind,state) VALUES(?,?,?,'done')",
-                                 (d, security, kind))
+                planned.add((d, security))
+            store.db.executemany("INSERT OR IGNORE INTO scopes VALUES(?,?,'expected','cmes_offline')", planned)
+            store.db.executemany("INSERT OR IGNORE INTO jobs(day,security,kind,state) VALUES(?,?,?,'done')",
+                                 ((d, security, kind) for d, security in planned))
             require(_fingerprint(before) == _fingerprint(path.stat()),
                     "OFFLINE_INPUT_CHANGED", "Input changed during preview: " + path.name)
             package_stats.append(dict(path=path, profile=profile, sha256=asset["sha256"],
@@ -129,7 +128,7 @@ def _iso_bounds(frequency, start, end):
     return start + "T00:00:00+08:00", end + "T23:59:59+08:00"
 
 
-def _preview_groups(store, release, counts, start, end):
+def _preview_groups(store, release, counts, start, end, reader):
     gaps = []
     coverage = []
     groups = store.db.execute(
@@ -151,7 +150,7 @@ def _preview_groups(store, release, counts, start, end):
         for frequency, security, first, last in groups:
             table, expected_series = ("bars_1d", 1) if frequency == "1d" else ("bars_1m", 7)
             official = (
-                release.read(table, security, *_iso_bounds(frequency, start or first, end or last))
+                release.read(table, security, *_iso_bounds(frequency, start or first, end or last), reader=reader)
                 if security in release.identifiers else []
             )
             by_day = {}
@@ -175,7 +174,7 @@ def _preview_groups(store, release, counts, start, end):
                 old = by_day.get(day, {})
                 # Keep known suspended days out of an asserted minute shortfall.
                 if frequency == "1m" and day not in package_days and security in release.identifiers:
-                    daily = release.read("bars_1d", security, day, day)
+                    daily = release.read("bars_1d", security, day, day, reader=reader)
                     if daily and str(daily[0].get("tradestatus")) == "0":
                         continue
                 after = set(old)
@@ -187,13 +186,28 @@ def _preview_groups(store, release, counts, start, end):
                 incoming = {}
                 for row in records:
                     incoming.setdefault(_norm_bar_key(frequency, row["label_at"]), []).append(dict(row))
+                if frequency == "1m" and alternate:
+                    regular = {_norm_bar_key("1m", t + "+08:00") for t in session_labels(day)}
+                    # Replace regular bars as a single source/day. Never splice CMES into Sina,
+                    # replace a complete day, or throw away the sole usable bar for a label.
+                    if (regular - old.keys() and set(incoming) == regular
+                            and all(len(r) == 1 for r in incoming.values())
+                            and {r["series_id"] for group in old.values() for r in group} == {6}):
+                        counts["replaced_partial_sina_days"] += 1
+                        counts["superseded_sina_rows"] += len(old)
+                        alternate = False
+                        existing = {}
+                    else:
+                        existing = old
+                else:
+                    existing = old
                 for label, rows in incoming.items():
                     reason = None
                     if len(rows) != 1:
                         reason = "package_conflict_rows"
-                    elif label in old:
+                    elif label in existing:
                         reason = ("existing_equal_rows" if any(_values(rows[0]) == _values(x)
-                                                               for x in old[label])
+                                                               for x in existing[label])
                                   else "existing_conflict_rows")
                     elif alternate:
                         reason = "alternate_series_rows"
@@ -265,7 +279,8 @@ def offline_dropbox(release_root, inbox, *, start=None, end=None, securities=Non
             counts, dates, packages = _load(store, release, imports, encoding, start, end, securities)
             for package in packages:
                 package["path"] = str(package["path"].relative_to(inbox))
-            coverage, gaps, days = _preview_groups(store, release, counts, start, end)
+            with closing(connection(memory="256MB", threads=2)) as reader:
+                coverage, gaps, days = _preview_groups(store, release, counts, start, end, reader)
         preview = dict(release=release.receipt(), import_id=import_id, scope=requested,
                        ignored_paths=ignored, packages=packages, counts=dict(counts), coverage=coverage,
                        gaps=gaps, input_first_date=min(dates, default=None),

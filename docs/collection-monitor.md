@@ -59,4 +59,4 @@
 
 第一条默认不送通知。第二条只生成 LaunchAgent，不安装；核对配置后以约定的 Mini 用户安装，默认每 5 分钟运行。首次扫描大型发布清单可能较慢，按同一个正式版本复跑只读小型缓存、当前指针和任务回执。
 
-给 A 宽设置 `ASHARE_COLLECTION_STATUS_PATH=/path/collection-status.json`，在 QuantWeb 首页进入「采集水位」。公开的账号部署由 quant-service 在既有登录态下代理，不需要客户端配置正式库路径。未配置时页面不伪装为正常，报告过期时会显示上次时间和过期提醒。
+运行 `setup_scheduled_collection.py` 时默认在 updater 根目录生成 `monitor.json` 与监控 LaunchAgent，保留已有自定义配置。将输出的 `collection_status_path` 填入 `deployment.json` 的 product profile（或设置优先级更高的 `ASHARE_COLLECTION_STATUS_PATH` 环境变量）。QuantWeb 的主导航和首页均可进入「采集水位」。公开的账号部署由 quant-service 在既有登录态下代理，不需要客户端配置正式库路径。未配置时页面不伪装为正常，报告过期时会显示上次时间和过期提醒。

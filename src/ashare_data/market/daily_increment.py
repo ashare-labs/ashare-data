@@ -7,6 +7,7 @@ import gzip
 import hashlib
 import json
 from pathlib import Path
+from threading import Event
 import re
 import signal
 import time
@@ -814,6 +815,14 @@ def collect_minutes(store, day, http, stopped, *, maximum=None, also_days=()):
     if maximum is not None:
         tasks = tasks[:maximum]
     iterator, completed = iter(tasks), 0
+    primary_blocked, secondary_blocked = Event(), Event()
+    enable_fallback = store.config.get("minute_eastmoney_fallback", True)
+
+    def unavailable(error):
+        return isinstance(error, SourceBlocked) or "source cooling down" in str(error)
+
+    def exhausted():
+        return primary_blocked.is_set() and (not enable_fallback or secondary_blocked.is_set())
 
     def fetch(key, jobs):
         security, status_day = key
@@ -833,6 +842,8 @@ def collect_minutes(store, day, http, stopped, *, maximum=None, also_days=()):
         http.history.refresh = refresh
         try:
             try:
+                if primary_blocked.is_set():
+                    raise SourceBlocked("Sina minute source paused for this run")
                 body, receipt = fetch_minute(http, security, window)
                 receipts.append(receipt)
                 for d in targets:
@@ -840,6 +851,8 @@ def collect_minutes(store, day, http, stopped, *, maximum=None, also_days=()):
                     cov["source"] = "sina"
                     attempts[d] = (rows, cov, receipt)
             except Exception as error:
+                if unavailable(error):
+                    primary_blocked.set()
                 for d in targets:
                     details[d] = {"sina": str(error)}
             needed = [
@@ -849,8 +862,10 @@ def collect_minutes(store, day, http, stopped, *, maximum=None, also_days=()):
                 # Do not hammer the earlier windows on which this source usually lacks OHLC.
                 and d in fallback_eligible
             ]
-            if needed and store.config.get("minute_eastmoney_fallback", True):
+            if needed and enable_fallback:
                 try:
+                    if secondary_blocked.is_set():
+                        raise SourceBlocked("Eastmoney minute source paused for this run")
                     body, receipt = fallback.fetch(http, security)
                     receipts.append(receipt)
                     for d in needed:
@@ -859,6 +874,8 @@ def collect_minutes(store, day, http, stopped, *, maximum=None, also_days=()):
                         if cov["state"] == "complete":
                             attempts[d] = rows, cov, receipt
                 except Exception as error:
+                    if unavailable(error):
+                        secondary_blocked.set()
                     for d in needed:
                         details.setdefault(d, {})[fallback.SOURCE] = str(error)
         finally:
@@ -870,7 +887,7 @@ def collect_minutes(store, day, http, stopped, *, maximum=None, also_days=()):
     with ThreadPoolExecutor(max_workers=workers) as pool:
         active = {}
         while active or not stopped():
-            while len(active) < workers and not stopped():
+            while len(active) < workers and not stopped() and not exhausted():
                 task = next(iterator, None)
                 if task is None:
                     break
@@ -913,19 +930,26 @@ def collect_minutes(store, day, http, stopped, *, maximum=None, also_days=()):
                             if changes["conflict"]:
                                 coverage["state"] = "quality_gap"
                             coverage.update(source_asset_id=asset, normalization_changes=dict(changes))
+                        failed_attempt = coverage["state"] == "source_unavailable"
                         if previous and coverage["state"] not in {"complete", "suspended", "window_expired"}:
                             if previous.get("observed_count", 0) > coverage.get("observed_count", 0):
                                 coverage = dict(previous)
                         if target_day in details:
                             coverage["source_attempts"] = details[target_day]
                         store.cover(target_day, security, "minute", coverage)
-                        store.finish(target_day, security, "minute")
+                        store.finish(target_day, security, "minute", error=(
+                            "minute source unavailable" if failed_attempt else None
+                        ))
                 completed += 1
                 if completed % 25 == 0 or not active:
                     emit("minute_progress", completed=completed, scheduled=len(tasks), security=security)
                 if completed % 100 == 0:
                     store.report(day)
                     store.budget()
+    if exhausted():
+        store.minute_sources_blocked = True
+        with store.db:
+            store.event("minute_sources_blocked", dict(day=day, attempted=completed, scheduled=len(tasks)))
     return completed
 
 
@@ -992,7 +1016,8 @@ def run(root, day, *, phase="all", max_minute_jobs=None, retry_sources=False, ca
             with store.db:
                 store.event("run_finished", dict(day=day, phase=phase, elapsed_seconds=time.monotonic() - started, stopped=stopped()))
             result = store.report(day)
-            result.update(elapsed_seconds=time.monotonic() - started, stopped=stopped())
+            result.update(elapsed_seconds=time.monotonic() - started, stopped=stopped(),
+                          minute_sources_blocked=getattr(store, "minute_sources_blocked", False))
             emit("run_finished", **result)
             return result
     finally:

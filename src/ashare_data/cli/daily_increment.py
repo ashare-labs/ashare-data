@@ -242,7 +242,8 @@ def _recorded_run(args):
         atomic_write(args.run_report, canonical(receipt))
     try:
         code = _run(args, receipt)
-        receipt["status"] = "interrupted" if code == 130 else "deferred" if receipt.get("deferred") else "succeeded"
+        receipt["status"] = ("interrupted" if code == 130 else "failed" if code
+                             else "deferred" if receipt.get("deferred") else "succeeded")
         return code
     except BaseException as error:
         receipt.update(status="failed", error_code=getattr(error, "code", type(error).__name__))
@@ -320,7 +321,11 @@ def _run(args, receipt):
         )
         if result["stopped"]:
             return 130
+        if result.get("minute_sources_blocked"):
+            receipt["error_code"] = "MINUTE_SOURCES_BLOCKED"
         for day in older:
+            if receipt.get("error_code"):
+                break
             result = run(
                 args.root,
                 day,
@@ -331,6 +336,8 @@ def _run(args, receipt):
             )
             if result["stopped"]:
                 return 130
+            if result.get("minute_sources_blocked"):
+                receipt["error_code"] = "MINUTE_SOURCES_BLOCKED"
     else:
         for day in days:
             result = run(
@@ -343,6 +350,9 @@ def _run(args, receipt):
             )
             if result["stopped"]:
                 return 130
+            if result.get("minute_sources_blocked"):
+                receipt["error_code"] = "MINUTE_SOURCES_BLOCKED"
+                break
     if args.publish or args.publish_if_mounted:
         pub = publish_increment(
             args.root,
@@ -351,4 +361,4 @@ def _run(args, receipt):
         )
         receipt.update({k: pub[k] for k in ("release_id", "manifest_sha256", "published_days", "deferred") if k in pub})
         print(json.dumps({"event": "increment_publish", **pub}, ensure_ascii=False), flush=True)
-    return 0
+    return 1 if receipt.get("error_code") else 0

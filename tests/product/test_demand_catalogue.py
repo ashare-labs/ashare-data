@@ -106,3 +106,27 @@ def test_pages_and_same_date_reads_scan_members_once_and_do_not_share_mutable_re
     assert len(evaluations) == 2 * count
     assert owner.catalogue(as_of='2024-01-10', query=ids[0])['total'] == 1
     assert len(evaluations) == 2 * count + 1
+
+
+def test_catalogue_new_ipo_and_exit_from_formal_scheduled_lifetime(tmp_path):
+    from ashare_data.storage.market_release import MarketRelease
+    from ashare_data.storage.scheduled_facts import publish, row
+    sid = "600001.XSHG"
+    store = LocalDailyStore(tmp_path)
+    store.db.executescript("""
+      CREATE TABLE release_instruments(instrument_id INTEGER,security TEXT,name TEXT);
+      CREATE TABLE release_identifiers(security TEXT,instrument_id INTEGER);
+      INSERT INTO release_identifiers VALUES('600001.XSHG',1);
+      INSERT INTO release_instruments VALUES(1,'600001.XSHG','new');
+    """)
+    store.db.commit()
+    store.close()
+    old = reader(tmp_path)
+    assert old.catalogue(as_of="2026-11-01")["total"] == 0
+    root = tmp_path / "published"
+    publish(root, [row("security_lifetime", sid, "lifetime", "2026-11-02", "2026-11-04T18:00:00+08:00",
+                       "baostock", "a"*64, dict(listed_on="2026-11-02", delisted_on="2026-11-04"))])
+    new = ReleasedDailyProduct({"market_release": MarketRelease(root).receipt()})
+    assert new.catalogue(as_of="2026-11-01")["total"] == 0
+    assert new.catalogue(as_of="2026-11-02")["securities"][0]["start_date"] == "2026-11-02"
+    assert new.catalogue(as_of="2026-11-04")["total"] == 0

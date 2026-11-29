@@ -239,6 +239,7 @@ class ReleasedDailyProduct(LocalDailyProduct):
         # One date/search result per pinned reader: paging and same-date calls
         # reuse membership work without retaining a cache for every trading day.
         self._catalogue_rows = lru_cache(maxsize=1)(self._historical_catalogue)
+        self._catalogue_lifetimes = None
 
     def _native_security(self, security):
         # Read access follows a verified publication identity, not a stock-code
@@ -372,6 +373,10 @@ class ReleasedDailyProduct(LocalDailyProduct):
 
     def _historical_catalogue(self, as_of, needle):
         items, unknown = [], []
+        if self._catalogue_lifetimes is None:
+            self._catalogue_lifetimes = (self.release.scheduled_facts().security_lifetimes(
+                list(self.release.identifiers), as_of="9999-12-30T00:00:00+00:00")
+                if self.release.manifest.get("scheduled_facts") else {})
         with self._read() as store:
             for row in store.db.execute(
                 "SELECT r.instrument_id,r.security,i.name FROM release_identifiers r "
@@ -389,6 +394,18 @@ class ReleasedDailyProduct(LocalDailyProduct):
                 facts = list(store.db.execute(
                     "SELECT ipo FROM listing_facts WHERE symbol=?", (symbol,)
                 ))
+                lifetime = self._catalogue_lifetimes.get(sid)
+                if lifetime:
+                    dates = lifetime["body"]
+                    if dates.get("delisted_on") and as_of >= dates["delisted_on"]:
+                        continue
+                    if dates.get("listed_on") and (not facts or all(not f[0] for f in facts)):
+                        code_start, code_end = store.code_bounds(symbol)
+                        if dates["listed_on"] <= as_of and (not code_start or code_start <= as_of) and (
+                                not code_end or as_of < code_end):
+                            items.append({**item, "start_date": dates["listed_on"], "name_is_historical": False,
+                                          "coverage_semantics": "retrospective scheduled listing/code interval"})
+                        continue
                 if not facts or any(not f[0] for f in facts):
                     unknown.append(sid)
                 elif LocalDailyStore.expected(store, symbol, as_of, as_of, [as_of]):

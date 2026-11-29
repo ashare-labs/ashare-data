@@ -16,6 +16,7 @@ from zoneinfo import ZoneInfo
 from ashare_data.cli.daily_increment import main as daily_update_cli
 from ashare_data.market.benchmarks import BENCHMARKS, DEFAULT_BENCHMARKS
 from ashare_data.storage.daily_increment import IncrementStore, rebind_config
+from ashare_data.storage.market_release import atomic_write, canonical
 
 
 def _write_plist(path, payload):
@@ -24,6 +25,39 @@ def _write_plist(path, payload):
     path.write_bytes(plistlib.dumps(payload, sort_keys=True))
     return str(path)
 
+
+
+def default_monitor_config(updater_root, release_root, benchmark_securities):
+    root = Path(updater_root)
+    feeds = [
+        dict(id="equity", label="个股日线", frequency="session", tables=["bars_1d"],
+             asset_class="equity", coverage_kind="daily", job="market"),
+        dict(id="minute", label="个股 1 分钟线", frequency="session", tables=["bars_1m"],
+             asset_class="equity", coverage_kind="minute", job="market"),
+    ]
+    if benchmark_securities:
+        feeds.append(dict(id="benchmark", label="基准指数日线", frequency="session", tables=["bars_1d"],
+                          asset_class="index", coverage_kind="benchmark", securities=list(benchmark_securities),
+                          job="market"))
+    for kind, label, frequency, day_field in [
+        ("distribution", "分红送转", "event", "observed_at"),
+        ("security_status", "证券状态", "session", "effective_date"),
+        ("filing", "财报", "event", "observed_at"),
+    ]:
+        feeds.append(dict(id=kind, label=label, frequency=frequency, scheduled_fact_kind=kind,
+                          scheduled_fact_date=day_field, due="23:30", job="facts"))
+    feeds.extend([
+        dict(id="index_members", label="指数成分", frequency="session",
+             membership_kind="csi_index", membership_groups=["000300", "000905"]),
+        dict(id="industry", label="申万行业", frequency="session", membership_kind="sw_industry"),
+    ])
+    return dict(release_root=str(release_root), calendar_db=str(root / "control.sqlite3"),
+                jobs={
+                    "market": dict(label="盘后正式发布", report=str(root / "market-evening-latest.json")),
+                    "facts": dict(label="公司事件与财报", format="dated_facts",
+                                  report=str(root / "scheduled-facts" / "{day}" / "result.json"),
+                                  lock=str(root / "scheduled-facts" / "scheduled-facts.lock")),
+                }, feeds=feeds)
 
 def render_launch_agents(
     output_dir,
@@ -150,12 +184,12 @@ def render_launch_agents(
         for key, label, hour, minute, command, only_weekdays in (
             (
                 "reference_membership", "membership-snapshots", 18, 0,
-                ["membership", "run", "--staging", str(updater_root / "membership")], True,
+                ["membership", "run", "--staging", str(updater_root / "membership"), "--due"], True,
             ),
             (
                 "scheduled_facts", "reference-facts", 22, 0,
                 ["scheduled-facts", "run", "--updater-root", str(updater_root),
-                 "--stage", str(updater_root / "scheduled-facts")], False,
+                 "--stage", str(updater_root / "scheduled-facts"), "--due"], False,
             ),
         ):
             launch_label = "local.ashare-data." + label
@@ -168,6 +202,7 @@ def render_launch_agents(
                     "ProgramArguments": [market_python, "-B", "-m", "ashare_data.cli",
                                          *command, "--release-root", root],
                     "StartCalendarInterval": intervals,
+                    "StartInterval": 900,
                     "RunAtLoad": False,
                     "ProcessType": "Background",
                     "StandardOutPath": str(logs_dir / (label + ".log")),
@@ -268,6 +303,12 @@ def setup_collection(
     finally:
         store.close()
 
+    if monitor_config is None:
+        monitor_config = updater_root / "monitor.json"
+        if not monitor_config.exists():
+            atomic_write(monitor_config, canonical(
+                default_monitor_config(updater_root, resolved_release, persisted["benchmark_securities"])
+            ))
     plists = render_launch_agents(
         output_plist_dir,
         market_python=market_python,
@@ -313,6 +354,8 @@ def setup_collection(
         "budget_bytes": persisted.get("budget_bytes"),
         "free_reserve_bytes": persisted.get("free_reserve_bytes"),
         "plists": plists,
+        "collection_monitor_config": str(monitor_config),
+        "collection_status_path": str(updater_root / "collection-status.json"),
         "installed_launch_agents": installed,
         "backfill_exit_code": backfill_exit,
     }

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from contextlib import ExitStack
 from datetime import date, datetime
 import hashlib
 import json
@@ -29,6 +30,20 @@ def day(value):
     return value
 
 
+def member_security(code):
+    """The stored market uses BJ.######; also read pre-fix snapshots without rewriting them."""
+    if isinstance(code, str) and re.fullmatch(r"[0-9]{6}\.(?:XBSE|XBEI|BJ)", code):
+        return "BJ." + code[:6]
+    require(isinstance(code, str) and re.fullmatch(r"(?:[0-9]{6}\.(?:XSHG|XSHE)|BJ\.[0-9]{6})", code),
+            "MEMBERSHIP_ROWS", "Invalid member identity")
+    return code
+
+
+def member_rows(rows):
+    return sorted(({**m, "security": member_security(m["security"])} for m in rows),
+                  key=lambda m: m["security"])
+
+
 def validate(event):
     require(event["kind"] in {"csi_index", "sw_industry"}, "MEMBERSHIP_KIND", "Unknown dataset")
     pattern = r"[0-9]{6}" if event["kind"] == "csi_index" else r"[0-9]{6}\.SI"
@@ -44,9 +59,8 @@ def validate(event):
     else:
         require(bool(members) and len(members) == event["expected_count"],
                 "MEMBERSHIP_ROWS", "Incomplete snapshot")
-        codes = [m["security"] for m in members]
-        require(all(re.fullmatch(r"[0-9]{6}\.(XSHG|XSHE|XBSE)", code) for code in codes)
-                and len(set(codes)) == len(codes),
+        codes = [member_security(m["security"]) for m in members]
+        require(len(set(codes)) == len(codes),
                 "MEMBERSHIP_ROWS", "Invalid or duplicate member identity")
         for row in members:
             require(row.get("name"), "MEMBERSHIP_ROWS", "Missing member name")
@@ -98,9 +112,10 @@ def load_event(release, item):
 
 def verify_historical(event, raw):
     value = json.loads(raw)
-    fields = ("kind", "group", "members", "effective_from", "effective_through", "expected_count")
+    fields = ("kind", "group", "effective_from", "effective_through", "expected_count")
     require(value["schema"] == "ad.reviewed_historical_membership.v1"
             and all(event[key] == value[key] for key in fields)
+            and member_rows(event["members"]) == member_rows(value["members"])
             and value["published_at"] == event["available_at"]
             and event["evidence"] == {
                 **value["evidence"], "artifact_sha256": hashlib.sha256(raw).hexdigest()
@@ -125,9 +140,19 @@ def guard(writer, manifest, prior):
         known.add(item["sha256"])
 
 
-def publish(root, paths):
+def publish(root, paths, *, defer_if_unavailable=False):
     """Commit locally staged observations; no source requested and no price data rewritten."""
-    with ReleaseWriter(root) as writer:
+    if not (Path(root) / "CURRENT.json").is_file():
+        if defer_if_unavailable:
+            return {"deferred": True, "reason": "release_root_unmounted_or_absent"}
+        raise FileNotFoundError(f"No formal release CURRENT.json at {root}")
+    with ExitStack() as stack:
+        try:
+            writer = stack.enter_context(ReleaseWriter(root))
+        except BlockingIOError:
+            if not defer_if_unavailable:
+                raise
+            return {"deferred": True, "reason": "writer_busy"}
         parent = MarketRelease(root)
         existing = parent.manifest.get(CONTRACT, [])
         known = {row["sha256"] for row in existing}

@@ -3,10 +3,13 @@
 import argparse
 import json
 import sys
+from datetime import datetime
+from zoneinfo import ZoneInfo
 from pathlib import Path
 
 from ashare_data.core.model import DataError
 from ashare_data.product.membership import ReleasedMembership
+from ashare_data.storage.market_release import atomic_write, canonical
 from ashare_data.storage.membership_release import publish
 
 
@@ -35,6 +38,7 @@ def main(argv=None):
     run = subs.add_parser("run", help="Collect and publish; scheduled command")
     collection(run)
     formal(run)
+    run.add_argument("--due", action="store_true", help="Capture when due and retry deferred publication")
     historical = subs.add_parser("backfill", help="Stage a reviewed dated archive without a network request")
     stage(historical)
     historical.add_argument("archive", type=Path)
@@ -56,12 +60,29 @@ def main(argv=None):
             read.add_argument("--as-of", required=True, help="Timestamp with offset; no future knowledge")
     args = parser.parse_args(argv)
 
-    def flush():
-        return publish(args.release_root, sorted((args.staging / "snapshots").glob("*.json")))
+    def flush(*, scheduled=False):
+        return publish(args.release_root, sorted((args.staging / "snapshots").glob("*.json")),
+                       defer_if_unavailable=scheduled)
 
     try:
         failed = False
         if args.command in {"collect", "run"}:
+            due = getattr(args, "due", False)
+            latest = args.staging / "scheduled-latest.json"
+            now = datetime.now(ZoneInfo("Asia/Shanghai"))
+            today = now.date().isoformat()
+            if due:
+                try:
+                    saved = json.loads(latest.read_bytes())
+                except FileNotFoundError:
+                    saved = {}
+                fresh = now.weekday() < 5 and now.hour >= 18 and saved.get("collection_day") != today
+                if not fresh:
+                    if saved.get("publication", {}).get("deferred"):
+                        saved["publication"] = flush(scheduled=True)
+                        atomic_write(latest, canonical(saved))
+                        print(json.dumps(saved, ensure_ascii=False))
+                    return 0
             from ashare_data.providers.free_updates.membership_history import collect
 
             def config(values):
@@ -75,7 +96,10 @@ def main(argv=None):
             result = collect(args.staging, benchmarks=config(args.benchmark), industry_levels=levels,
                              industry_groups=industry)
             if args.command == "run":
-                result["publication"] = flush()
+                result["publication"] = flush(scheduled=True)
+            if due:
+                compact = {"collection_day": today, "publication": result["publication"]}
+                atomic_write(latest, canonical(compact))
             failed = bool(result["discovery_errors"]) or any(
                 r["status"] != "received" for r in result["captures"])
         elif args.command == "backfill":
