@@ -1,11 +1,12 @@
 """Pinned readers open the target release manifest directly without recursive parent chain traversal."""
 
-from collections import Counter
+from collections import Counter, OrderedDict
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 
+from ashare_data.storage import market_release
 from ashare_data.storage.market_release import MarketRelease, ReleaseWriter
 from test_market_release import chunk, manifest, metadata
 
@@ -35,6 +36,8 @@ def test_pinned_release_reads_target_manifest_without_parent_traversal(chain, mo
         reads[path] += 1
         return read_bytes(path)
 
+    # A writer may have verified and cached the parent; exercise a cold pinned read.
+    monkeypatch.setattr(market_release, "_parsed_release_cache", OrderedDict())
     monkeypatch.setattr(Path, "read_bytes", read)
     reader = MarketRelease(chain.root, 1)
     assert reader.release_id == 1
