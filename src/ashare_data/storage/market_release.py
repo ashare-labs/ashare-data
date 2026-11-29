@@ -45,6 +45,7 @@ _manifest_lock = Lock()
 _PARENT_CACHE_ENTRIES = 128
 _parent_link_cache = OrderedDict()
 _PARSED_CACHE_ENTRIES = 4
+_PARSED_LARGE_MANIFEST_BYTES = 128 * 1024**2
 _SMALL_MANIFEST_BYTES = 1024 * 1024
 _parsed_release_cache = OrderedDict()
 _metadata_db_pool = OrderedDict()
@@ -349,10 +350,13 @@ class ReleaseWriter:
         if old:
             require(expected_parent_sha256 is None or expected_parent_sha256 == old["sha256"],
                     "MARKET_PARENT_CHANGED", "Current parent SHA differs; prepare again")
-            prior_body = (self.root / "releases" / f"{parent:08d}.json").read_bytes()
-            require(hashlib.sha256(prior_body).hexdigest() == old["sha256"],
+            prior_path = self.root / "releases" / f"{parent:08d}.json"
+            require(sha_file(prior_path) == old["sha256"],
                     "MARKET_RELEASE_INTEGRITY", "Current parent manifest changed")
-            prior = json.loads(prior_body)
+            # The locked parent is already parsed in a normal publication. Stream its
+            # checksum, then reuse that parse rather than allocating a second giant graph.
+            prior_release = MarketRelease(self.root, parent, expected_manifest_sha256=old["sha256"])
+            prior = prior_release.manifest
             prior_financial = prior.get("financial_reference_tables")
             if prior_financial:
                 incoming = manifest.get("financial_reference_tables")
@@ -367,7 +371,6 @@ class ReleaseWriter:
         release_id = (parent or 0) + 1
         inherited_objects = set()
         if old and not verify_unchanged:
-            prior_release = MarketRelease(self.root, parent, expected_manifest_sha256=old["sha256"])
             inherited_objects = {
                 (f["path"], f["sha256"], f["bytes"]) for f in prior_release.files
             }
@@ -424,8 +427,7 @@ class ReleaseWriter:
             else:
                 require(inherited_delta is None, "DAILY_METADATA_HISTORY",
                         "Materializing new SQLite metadata must fold the active overlay")
-                pinned_parent = MarketRelease(self.root, parent, expected_manifest_sha256=old["sha256"])
-                daily_metadata.validate_fold(pinned_parent, self.root / metadata["path"])
+                daily_metadata.validate_fold(prior_release, self.root / metadata["path"])
         if prior_financial and (not old or metadata != prior.get("metadata")):
             prior_metadata = self.root / prior["metadata"]["path"]
             require(prior_metadata.stat().st_size == prior["metadata"]["bytes"] and
@@ -546,12 +548,22 @@ class MarketRelease:
         path = self.root / "releases" / f"{release_id:08d}.json"
         require(path.is_file(), "MARKET_RELEASE_INTEGRITY", "Release manifest not found")
         st = path.stat()
-        cache_key = (path, st.st_size, st.st_mtime_ns, release_id)
+        cache_key = (path, st.st_size, st.st_mtime_ns, st.st_ctime_ns, st.st_ino, st.st_dev, release_id)
+        large = st.st_size > _PARSED_LARGE_MANIFEST_BYTES
+        is_current = release_id == pointer["release_id"]
         with _manifest_lock:
             cached = _parsed_release_cache.get(cache_key)
             if cached is not None:
                 _parsed_release_cache.move_to_end(cache_key)
             else:
+                admit_large = large and is_current and not any(
+                    key[0].parent == path.parent and key[-1] > release_id for key in _parsed_release_cache
+                )
+                if admit_large:
+                    # Drop obsolete large cache entries before allocating another giant graph.
+                    for key in list(_parsed_release_cache):
+                        if key[1] > _PARSED_LARGE_MANIFEST_BYTES:
+                            del _parsed_release_cache[key]
                 raw = path.read_bytes()
                 parsed = json.loads(raw)
                 require(
@@ -566,6 +578,7 @@ class MarketRelease:
                     if release_id == pointer["release_id"]
                     else hashlib.sha256(raw).hexdigest()
                 )
+                del raw
                 self.metadata_path = self.verify(parsed["metadata"])
                 with self.metadata(parsed["metadata"]) as db:
                     instruments = {
@@ -586,9 +599,10 @@ class MarketRelease:
                     "identifiers": identifiers,
                     "file_index": file_index,
                 }
-                _parsed_release_cache[cache_key] = cached
-                while len(_parsed_release_cache) > _PARSED_CACHE_ENTRIES:
-                    _parsed_release_cache.popitem(last=False)
+                if admit_large or not large:
+                    _parsed_release_cache[cache_key] = cached
+                    while len(_parsed_release_cache) > _PARSED_CACHE_ENTRIES:
+                        _parsed_release_cache.popitem(last=False)
         self.metadata_path = self.verify(cached["manifest"]["metadata"])
         self.sha256 = (
             pointer["sha256"] if release_id == pointer["release_id"] else cached["sha256"]

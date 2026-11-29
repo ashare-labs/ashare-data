@@ -154,6 +154,9 @@ def clone_baseline(base, output):
         objects = [manifest["metadata"], *manifest["files"], *manifest.get("evidence", [])]
         if manifest.get(daily_metadata.CONTRACT):
             objects.append(manifest[daily_metadata.CONTRACT]["object"])
+        if manifest.get("native_macro_metadata"):
+            objects.append(manifest["native_macro_metadata"])
+        objects.extend(x["data"] for x in manifest.get("eastmoney_block_trades", []))
         for obj in objects:
             source = release.verify(obj)
             target = root / obj["path"]
@@ -169,6 +172,20 @@ def clone_baseline(base, output):
             root / "releases" / f"{number:08d}.json",
             (base.root / "releases" / f"{number:08d}.json").read_bytes(),
         )
+    # Post-publication admission is intentionally separate from manifests. Preserve the
+    # existing readback receipts for the candidate's already-cloned frozen lineage.
+    for name, identities in (
+        ("block-trade-admission", [x["capture_id"] for x in base.manifest.get("eastmoney_block_trades", [])]),
+        ("native-macro-admission", [x["bundle_id"]
+            for chain in base.manifest.get("native_macro_sources", {}).get("chains", {}).values()
+            for x in chain["bundles"]]),
+    ):
+        for identity in identities:
+            receipt = base.root / name / (identity + ".json")
+            if receipt.is_file():
+                target = root / name / receipt.name
+                target.parent.mkdir(parents=True, exist_ok=True)
+                atomic_write(target, receipt.read_bytes())
     atomic_write(
         root / "CURRENT.json",
         canonical(
@@ -1503,7 +1520,7 @@ def publish_increment(
                     offline_import: dict(trade_dates=pending_days, added_rows=counts["adopted"],
                                          repaired_gaps=repaired_gaps),
                 }
-            writer.publish(
+            pointer = writer.publish(
                 manifest,
                 expected_parent=parent.release_id,
                 expected_parent_sha256=parent.sha256,
@@ -1512,9 +1529,10 @@ def publish_increment(
             (store.root / "pending-publish.json").unlink(missing_ok=True)
             for item in writer.work.glob(f"*{batch_id}*"):
                 item.unlink(missing_ok=True)
-            published = MarketRelease(target)
+            # A separate product read probes the committed new snapshot. The publisher
+            # already has its exact pointer; do not parse the whole new graph alongside the parent.
             return dict(
-                published.receipt(),
+                parent.receipt(), release_id=pointer["release_id"], manifest_sha256=pointer["sha256"],
                 unchanged=False,
                 published_days=pending_days,
                 adopted_days_by_table=adopted_days_sorted,

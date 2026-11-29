@@ -90,6 +90,12 @@ def test_consuming_layered_parent_with_offline_then_scheduled_publish(tmp_path, 
         candidate_id=candidate["candidate_id"], parent_sha256=base.sha256, release_id=macro.release_id,
         manifest_sha256=macro.sha256, readback_at="2026-10-31T20:00:00+00:00")))
     layered = _block(_layer(macro))
+    clone = tmp_path / "candidate-clone"
+    increment_release.clone_baseline(layered, clone)
+    replica = MarketRelease(clone)
+    assert replica.native_macro().point(174, "MAKE_INDEX", "2026-09-01")["value"] == 50
+    assert replica.block_trades("600000.SH", "2026-10-21", "2026-10-21",
+                                datetime(2026, 10, 21, 10, tzinfo=timezone.utc), 20)[0]["amount"] == 7500000
 
     with layered.metadata() as db:
         assert tuple(db.execute("SELECT MAX(batch_id) FROM data_batches").fetchone()) == (40,)
@@ -167,3 +173,43 @@ def test_overlay_conflict_keeps_current_and_frozen_files_unchanged(tmp_path):
     assert error.value.code == "DAILY_METADATA_OVERLAP"
     assert (root / "CURRENT.json").read_bytes() == before
     assert not (root / "releases" / f"{layered.release_id + 1:08d}.json").exists()
+
+
+def test_large_release_cache_retains_only_new_current_and_publish_reuses_parse(tmp_path, monkeypatch):
+    import json
+
+    from ashare_data.storage import market_release as market
+
+    root = tmp_path / "small"
+    _create_categorized_cmes_baseline(root)
+    small = MarketRelease(root)
+    layered = _layer(small)
+    keys = [k for k in market._parsed_release_cache if k[0].parent == root / "releases"]
+    assert {k[-1] for k in keys} == {small.release_id, layered.release_id}
+
+    root = tmp_path / "large"
+    _create_categorized_cmes_baseline(root)
+    monkeypatch.setattr(market, "_PARSED_LARGE_MANIFEST_BYTES", 128)
+    parent = MarketRelease(root)
+    loads = json.loads
+    decoded = []
+
+    def track_loads(data, *args, **kwargs):
+        result = loads(data, *args, **kwargs)
+        if isinstance(result, dict) and "metadata" in result and "files" in result:
+            decoded.append(result["release_id"])
+        return result
+
+    monkeypatch.setattr(market.json, "loads", track_loads)
+    with ReleaseWriter(root, free_reserve_bytes=0, categorized=True) as writer:
+        writer.publish(parent.manifest, expected_parent=parent.release_id,
+                       expected_parent_sha256=parent.sha256, verify_unchanged=False)
+    assert decoded == []
+    monkeypatch.undo()
+
+    # Reenable the test limit while keeping other module state untouched.
+    monkeypatch.setattr(market, "_PARSED_LARGE_MANIFEST_BYTES", 128)
+    newest = MarketRelease(root)
+    assert MarketRelease(root, parent.release_id).sha256 == parent.sha256
+    keys = [k for k in market._parsed_release_cache if k[0].parent == root / "releases"]
+    assert {k[-1] for k in keys} == {newest.release_id}
