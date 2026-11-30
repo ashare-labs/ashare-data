@@ -38,6 +38,7 @@ from ashare_data.storage.market_release import (
 
 VERSION = "ad-free-daily-candidate.v1"
 COMPACT_THRESHOLD_BYTES = 2 * 1024**3
+_STAGING_COMPACTION_CONTRACT = "retained_cmes_staging_metadata"
 _CONSUMER_SELECTION_TABLES = (
     "reference.cmes_company",
     "corporate_action.cmes_ipo",
@@ -209,7 +210,11 @@ def _copy_parent_metadata(parent, target_path, *, compact_staging=True):
         # Explicit descriptor opens the immutable base only; TEMP overlay views are not
         # preserved by SQLite backup. Replay its small delta after materializing the base.
         with parent.metadata(parent.manifest["metadata"]) as src:
-            if not compact_staging or source_size <= COMPACT_THRESHOLD_BYTES:
+            # The inherited receipt marks a base whose CMES import staging rows were
+            # already discarded. Later increments add market data, not import staging.
+            if (not compact_staging or source_size <= COMPACT_THRESHOLD_BYTES
+                    or src.execute("SELECT 1 FROM release_contracts WHERE name=?",
+                                   (_STAGING_COMPACTION_CONTRACT,)).fetchone()):
                 src.backup(db, pages=65536)
             else:
                 compacted_from = dict(
@@ -321,8 +326,8 @@ def metadata(store, parent, writer, days, digest, batch_id, *, compact_staging=T
     )
     if compacted_from is not None:
         db.execute(
-            "INSERT OR IGNORE INTO release_contracts VALUES('retained_cmes_staging_metadata',?)",
-            (canonical(compacted_from).decode(),),
+            "INSERT OR IGNORE INTO release_contracts VALUES(?,?)",
+            (_STAGING_COMPACTION_CONTRACT, canonical(compacted_from).decode()),
         )
     for row in store.db.execute("SELECT * FROM instruments ORDER BY instrument_id"):
         old = db.execute(

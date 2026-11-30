@@ -2,11 +2,14 @@
 from contextlib import closing
 from datetime import datetime, timezone
 from decimal import Decimal
+import json
 import sqlite3
 
 import pytest
 
+from ashare_data.cli import daily_increment as daily_cli
 from ashare_data.core.model import DataError
+from ashare_data.market import increment_schedule
 from ashare_data.storage import daily_metadata, increment_release
 from ashare_data.storage.daily_increment import IncrementStore, initialize
 from ashare_data.storage.market_release import MarketRelease, ReleaseWriter, atomic_write, canonical
@@ -138,24 +141,38 @@ def test_consuming_layered_parent_with_offline_then_scheduled_publish(tmp_path, 
 
     updater = initialize(tmp_path / "updater", dict(config(),
                         base_release={"root": str(root), "mode": "current"}))
-    day = "2026-10-23"
+    # Keep the cutoff below the compacted file size across two *changed* daily
+    # publications through the actual scheduled CLI. The inputs below are already
+    # collected, so the scheduler need not queue additional network requests.
+    def unexpected_compaction(*_):
+        pytest.fail("already compacted parent re-entered the row-by-row staging rebuild")
+
+    monkeypatch.setattr(increment_release, "_compact_parent_tables", unexpected_compaction)
+    monkeypatch.setattr(increment_schedule, "due_plan",
+                        lambda store: dict(days=[], benchmark_days=[], latest_ready_day=None))
+    report = tmp_path / "scheduled.json"
     stock = "600000.XSHG"
-    with closing(IncrementStore(updater)) as store, store.db:
-        store.plan(day, [{"security": stock, "name": "test", "source": "fixture"}])
-        store.capture({"sha256": "next-asset", "path": "fixture", "source": "sohu"})
-        store.observe("sohu", "1d", stock, day, dict(
-            open_price="10", high_price="11", low_price="9", close_price="10.45",
-            volume_shares=100, turnover_cny="1045"), "next-asset", 1, day + "T12:00:00Z")
-        for kind in ("daily", "minute", "factor"):
-            store.finish(day, stock, kind)
-    monkeypatch.undo()
-    daily = increment_release.publish_increment(updater, release_root=root, days=[day], free_reserve_bytes=0)
-    assert daily["added_rows"] == 1
-    newest = MarketRelease(root)
-    assert newest.read("bars_1d", stock, day, day)[0]["close_price"] == Decimal("10.45")
-    assert newest.read("bars_1d", stock, day, day)[0]["batch_id"] == 42
-    with newest.metadata() as db:
-        assert db.execute("SELECT 1 FROM data_batches WHERE batch_id=40").fetchone()
+    for day, batch_id in (("2026-10-23", 42), ("2026-10-26", 43)):
+        asset = "next-asset-" + day
+        with closing(IncrementStore(updater)) as store, store.db:
+            store.plan(day, [{"security": stock, "name": "test", "source": "fixture"}])
+            store.capture({"sha256": asset, "path": "fixture", "source": "sohu"})
+            store.observe("sohu", "1d", stock, day, dict(
+                open_price="10", high_price="11", low_price="9", close_price="10.45",
+                volume_shares=100, turnover_cny="1045"), asset, 1, day + "T12:00:00Z")
+            for kind in ("daily", "minute", "factor"):
+                store.finish(day, stock, kind)
+        assert daily_cli.main(["run", "--due", "--root", str(updater),
+                               "--publish-if-mounted", "--run-report", str(report)]) == 0
+        daily = json.loads(report.read_bytes())
+        assert daily["status"] == "succeeded" and daily["published_days"] == [day]
+        newest = MarketRelease(root)
+        row = newest.read("bars_1d", stock, day, day)[0]
+        assert (row["close_price"], row["batch_id"]) == (Decimal("10.45"), batch_id)
+        with newest.metadata() as db:
+            assert db.execute("SELECT 1 FROM data_batches WHERE batch_id=40").fetchone()
+        with folded.metadata() as db:
+            assert not db.execute("SELECT 1 FROM data_batches WHERE batch_id=?", (batch_id,)).fetchone()
     with MarketRelease(root, layered.release_id).metadata() as db:
         assert db.execute("SELECT 1 FROM data_batches WHERE batch_id=40").fetchone()
         assert db.execute("SELECT 1 FROM data_batches WHERE batch_id=41").fetchone() is None
